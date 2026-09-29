@@ -13,6 +13,7 @@
 /* Who the ruleset is written for. */
 #define HP_FMT_HASHCAT 0
 #define HP_FMT_CRACKER 1
+#define HP_FMT_CPCFG 2
 
 typedef struct
 {
@@ -46,7 +47,7 @@ typedef struct
   int mw_max;
   bool mw_off;
   bool verbose;    /* report what each pass costs */
-  int format;      /* HP_FMT_HASHCAT or HP_FMT_CRACKER */
+  int format;      /* HP_FMT_HASHCAT, HP_FMT_CRACKER or HP_FMT_CPCFG */
   bool budget_set; /* -M was typed: the ceiling is meant, not inferred */
 } hp_opts_t;
 

@@ -115,7 +115,7 @@ endif
 OBJDIR = obj
 
 SRC = src/main.c src/pcfg_trainer.c src/pcfg_trainer_utils.c src/pcfg_trainer_omen.c \
-      src/pcfg_trainer_tokenize.c src/pcfg_trainer_keyboard.c \
+      src/pcfg_tld_table.c src/pcfg_trainer_tokenize.c src/pcfg_trainer_keyboard.c src/pcfg_keyboard_tables.c \
       src/pcfg_ruleset.c src/pcfg_ruleset_inspect.c src/pcfg_store.c src/pcfg_multiword.c \
       src/pcfg_platform.c src/pcfg_common.c src/pcfg_unicode_tables.c
 OBJ = $(SRC:src/%.c=$(OBJDIR)/%.o)

@@ -11,11 +11,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <inttypes.h>
+#include <inttypes.h> /* not for this header: for the PRI macros five of the sources print with */
 #include <stdio.h>
 
-/* The trainer's own version; the ruleset format has its own, in config.ini. */
-#define HP_VERSION "1.0"
+/* The trainer's own version. The ruleset format has its own, in config.ini. */
+#define HP_VERSION "2.0"
 
 /* What a reader can carry, mirrored from hashcat's feed so the two agree. */
 #define PCFG_MAXSLOT 48
@@ -46,8 +46,8 @@
 #define HP_TY_PRINCE 'p'   /* what each section was, as a type */
 #define HP_TY_RAW 'r'      /* the base structure with E and W kept */
 #define HP_TY_WEBPFX 'q'   /* the http:// or www. a URL came with */
-#define HP_TY_FULLMAIL 'e' /* the whole address, only with --save-sensitive */
-#define HP_TY_FULLURL 'u'  /* the whole URL, only with --save-sensitive */
+#define HP_TY_FULLMAIL 'e' /* the whole address, only with --sensitive-enable */
+#define HP_TY_FULLURL 'u'  /* the whole URL, only with --sensitive-enable */
 
 /* One parsed segment of a password. `value` points into the password buffer. */
 typedef struct
@@ -74,6 +74,10 @@ extern const hp_range_t hp_letter_ranges[];
 extern const size_t hp_letter_ranges_cnt;
 extern const hp_range_t hp_digit_ranges[];
 extern const size_t hp_digit_ranges_cnt;
+extern const hp_range_t hp_mark_ranges[];
+extern const size_t hp_mark_ranges_cnt;
+extern const hp_range_t hp_zerow_ranges[];
+extern const size_t hp_zerow_ranges_cnt;
 extern const hp_range_t hp_upper_ranges[];
 extern const size_t hp_upper_ranges_cnt;
 extern const hp_casemap_t hp_tolower_map[];
@@ -81,14 +85,58 @@ extern const size_t hp_tolower_map_cnt;
 extern const hp_casemap_t hp_toupper_map[];
 extern const size_t hp_toupper_map_cnt;
 
+bool hp_is_utf8 (const char *s, int n);
 int utf8_decode (const char *s, int len, uint32_t *cp);
 int utf8_encode (char *buf, uint32_t cp);
+int utf8_encode_width (char *buf, uint32_t cp, int width);
 int utf8_cplen (const char *s, int bytelen);
 int utf8_is_alpha (uint32_t cp);
 int utf8_is_digit (uint32_t cp);
+int utf8_is_mark (uint32_t cp);
+int hp_dispw (uint32_t cp);
+int hp_fit (char *dst, size_t dstsz, const char *src, int cols);
 int utf8_is_upper (uint32_t cp);
 uint32_t utf8_to_lower (uint32_t cp);
 uint32_t utf8_to_upper (uint32_t cp);
+
+/* Counts are added up in int64_t and a weighted corpus decides how large they get, so the
+ * sum has a ceiling the corpus does not know about. Wrapping past it is worse than losing
+ * precision at the top: a negative total makes hp_write_one () skip the list and report
+ * success, and a total that wraps back round positive divides every count by less than the
+ * real sum, so a list of terminals each comes out at probability 1 and the list sums to
+ * three. Saturating keeps the ordering and keeps the invariant. The OMEN pass has had this
+ * since it was written. This is the same function, where everything else can reach it. */
+
+static inline int64_t hp_sat_add (int64_t a, int64_t b)
+{
+  if ((b > 0) && (a > (INT64_MAX - b))) return INT64_MAX;
+
+  return a + b;
+}
+
+/*
+ * The same ceiling, held across threads. A plain __atomic_fetch_add () commits the overflow
+ * and only then has anything to clamp, and pinning the result afterwards is a second store
+ * that a concurrent add can undo, so the test and the add have to be one operation.
+ *
+ * The counters this guards are reached once per line per worker, and the exchange only ever
+ * spins on contention for the same counter, which is what an ordinary add does too.
+ */
+
+static inline int64_t hp_sat_add_atomic (int64_t *p, int64_t b)
+{
+  int64_t cur = __atomic_load_n (p, __ATOMIC_RELAXED);
+
+  for (;;)
+  {
+    const int64_t want = hp_sat_add (cur, b);
+
+    if (cur == want) return cur; /* already at the ceiling, so nothing to store */
+
+    if (__atomic_compare_exchange_n (p, &cur, want, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      return want;
+  }
+}
 
 typedef struct hp_mem
 {
@@ -97,7 +145,7 @@ typedef struct hp_mem
   struct hp_mem *parent; /* the total everything draws on, NULL at the top */
 } hp_mem_t;
 
-/* A pool with no parent is the whole ceiling; one with a parent has a share. The
+/* A pool with no parent is the whole ceiling. One with a parent has a share. The
  * word set and the OMEN contexts each get one: they run first and never shrink. */
 void hp_mem_init (hp_mem_t *m, size_t budget);
 void hp_mem_share (hp_mem_t *m, hp_mem_t *parent, size_t cap);
@@ -114,6 +162,12 @@ typedef struct pcfg_words pcfg_words_t;
 
 extern pcfg_words_t *hp_words;
 
+/* The longest run the splitting applies to. It bounds the cut table the splitter walks, and
+ * a compound word is not a hundred and twenty-eight characters long; --mw-len-max took any
+ * integer at all before, so the run it gated was bounded by the line length. */
+
+#define PCFG_MW_MAXCP 128
+
 pcfg_words_t *pcfg_multiword_init (int threshold, int min_len, int max_len);
 void pcfg_multiword_destroy (pcfg_words_t *mw);
 void pcfg_multiword_train (pcfg_words_t *mw, const char *pw, int pwlen, int64_t n);
@@ -122,6 +176,7 @@ void pcfg_multiword_pretrain (pcfg_words_t *mw, bool on);
 void pcfg_multiword_threaded (pcfg_words_t *mw, bool on);
 void pcfg_multiword_account (pcfg_words_t *mw, hp_mem_t *mem);
 int pcfg_multiword_save (pcfg_words_t *mw, const char *path, int64_t min_count);
+int pcfg_multiword_min_split (const pcfg_words_t *mw);
 int pcfg_multiword_parse (pcfg_words_t *mw, const char *alpha, int alen, int *parts, int max_parts);
 
 typedef struct
@@ -130,11 +185,36 @@ typedef struct
   int len;
 } pcfg_kb_walk_t;
 
+/* One row of a keyboard, as the keys a finger walks along. A key that types nothing on its
+ * own is the gap byte: it holds its column and can neither begin nor continue a walk. */
+
+typedef struct
+{
+  const char *plain;
+  const char *shifted; /* NULL where the layout shifts into nothing a walk can use */
+} pcfg_kb_row_t;
+
+typedef struct
+{
+  const char *name;
+  pcfg_kb_row_t rows[8];
+} pcfg_kb_layout_t;
+
+/* src/pcfg_tld_table.c, generated by tools/gen_tlds.py from IANA's list. */
+extern const int pcfg_tld_cnt;
+extern const int pcfg_tld_maxlen;
+extern const char *const pcfg_tlds[];
+
+/* src/pcfg_keyboard_tables.c, generated by tools/gen_keyboards.py. */
+extern const int pcfg_kb_layout_cnt;
+extern const int pcfg_kb_key_cnt;
+extern const pcfg_kb_layout_t pcfg_kb_layouts[];
+
 int pcfg_keyboard_walks (const char *pw, int pwlen, pcfg_kb_walk_t *walks, int max_walks);
 
 /* What the email and website passes took apart, which the sections do not carry:
  * the provider after the '@', the host of a URL, and the "http://www." it came
- * with. Zero length means the pass found nothing; pass NULL to be told nothing. */
+ * with. Zero length means the pass found nothing. Pass NULL to be told nothing. */
 typedef struct
 {
   char provider[256];
@@ -160,6 +240,11 @@ typedef struct hp_store hp_store_t;
 
 hp_store_t *hp_store_new (int nshard, size_t arena_block);
 void hp_store_free (hp_store_t *st);
+/* The occurrences a key has had are counted in a 4 bit cell of the counting filter, so the
+ * threshold a key is admitted at cannot be asked for past what that cell holds. main () refuses
+ * a larger --admission-min rather than letting it mean 15, which is what it used to mean. */
+#define HP_ADMIT_MAX 15
+
 void hp_store_limit (hp_store_t *st, size_t budget, int admit, size_t filter_bytes);
 void hp_store_account (hp_store_t *st, hp_mem_t *m);
 int64_t hp_store_refused (const hp_store_t *st);

@@ -69,29 +69,29 @@ int hp_unhex (const char *s, int len, char *out, int outmax)
   return n / 2;
 }
 
-/* What is left after decoding $HEX[]: bytes from a file that was not text. */
+/*
+ * What is left after decoding $HEX[]: bytes from a file that was not text.
+ *
+ * Only the line terminators come off. A password is $HEX[]-wrapped precisely
+ * because it carries a byte a wordlist cannot hold in the clear, and a leading
+ * or trailing space is the commonest of them: trimming those here made
+ * $HEX[70617373776f726420] train as "password", so the same password trained
+ * one way in the clear and another encoded, and the guess built from it could
+ * not match the hash it came from. 765 distinct rockyou passwords end in
+ * whitespace.
+ */
 
 static int trim_ends (const char *s, int len, int *start_out)
 {
   int a = 0, b = len;
 
-  for (;;)
-  {
-    while ((a < b) && (((unsigned char) s[a] == 0x20) || ((unsigned char) s[a] == 0x09) ||
-                       ((unsigned char) s[a] == 0x0A) || ((unsigned char) s[a] == 0x0D))) a++;
+  /* The leading and trailing skips are the same scan from the two ends. This one was a
+   * for (;;) built around a continue that went with the non-breaking-space branch. What was
+   * left could only ever run once and read as a retry loop that is not one. */
 
-    /* the non-breaking space, which arrives stuck to values copied off the web */
-    if (((b - a) >= 2) && ((unsigned char) s[a] == 0xC2) && ((unsigned char) s[a + 1] == 0xA0))
-    {
-      a += 2;
-      continue;
-    }
+  while ((a < b) && (((unsigned char) s[a] == 0x0A) || ((unsigned char) s[a] == 0x0D))) a++;
 
-    break;
-  }
-
-  while ((b > a) && (((unsigned char) s[b - 1] == 0x20) || ((unsigned char) s[b - 1] == 0x09) ||
-                     ((unsigned char) s[b - 1] == 0x0A) || ((unsigned char) s[b - 1] == 0x0D))) b--;
+  while ((b > a) && (((unsigned char) s[b - 1] == 0x0A) || ((unsigned char) s[b - 1] == 0x0D))) b--;
 
   *start_out = a;
 
@@ -176,7 +176,7 @@ int hp_recover (char *buf, int len, int outmax)
   const unsigned char *d = (const unsigned char *) (buf + start);
 
   int kind = utf16_kind (d, len);
-  int off  = 0;
+  int off = 0;
 
   /* the stray NUL left in front by a reader splitting a UTF-16 file on the 0A byte */
   if ((kind == 0) && (len > 1) && (d[0] == 0))
@@ -201,7 +201,7 @@ int hp_recover (char *buf, int len, int outmax)
     if (n > 0)
     {
       /* the text may end in its own CR even after the conversion */
-      int s2      = 0;
+      int s2 = 0;
       const int m = trim_ends (tmp, n, &s2);
 
       if ((m > 0) && (m <= outmax))
@@ -306,7 +306,7 @@ static bool is_bare_digest (const char *s, int len)
 
   while ((n < len) && (is_hex_digit ((unsigned char) s[n]) == true)) n++;
 
-  /* Sixteen is LM and DES; past forty-eight it is a blob, and nobody types one. */
+  /* Sixteen is LM and DES. Past forty-eight it is a blob, and nobody types one. */
   const bool digest_len = ((n == 16) || (n == 32) || (n == 40) || (n == 56) ||
                            (n == 64) || (n == 96) || (n == 128) || ((n >= 48) && ((n & 1) == 0)));
 

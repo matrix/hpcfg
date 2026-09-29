@@ -29,13 +29,13 @@ pcfg_words_t *pcfg_multiword_init (int threshold, int min_len, int max_len)
 
   if (mw == NULL) return NULL;
 
-  mw->words     = hp_store_new (16, 4u << 20);
+  mw->words = hp_store_new (16, 4u << 20);
   mw->threshold = threshold;
 
   /* The admission filter cannot be used here, though it looks as if it could. */
 
-  mw->min_len       = min_len;
-  mw->max_len       = max_len;
+  mw->min_len = min_len;
+  mw->max_len = (max_len > PCFG_MW_MAXCP) ? PCFG_MW_MAXCP : max_len;
   mw->min_check_len = min_len * 2;
 
   return mw;
@@ -94,7 +94,7 @@ static int mw_key (const char *word, int len, char *out, int outsz)
 
     char enc[4];
 
-    const int elen = utf8_encode (enc, utf8_to_lower (cp));
+    const int elen = utf8_encode_width (enc, utf8_to_lower (cp), n);
 
     if ((oi + elen) > outsz) return -1;
 
@@ -110,7 +110,9 @@ void pcfg_multiword_train (pcfg_words_t *mw, const char *pw, int pwlen, int64_t 
 {
   if ((mw == NULL) || (mw->readonly != 0)) return;
 
-  char key[PCFG_MAXLINE];
+  /* Not on the stack: a frame this large makes mingw emit a ___chkstk_ms probe that touches
+   * seventeen pages on every call, and both callers run once per item. */
+  static _Thread_local char key[PCFG_MAXLINE];
 
   /* A DELIBERATE DIVERGENCE from pcfg-cracker and pcfg-go. */
 
@@ -147,7 +149,7 @@ void pcfg_multiword_train (pcfg_words_t *mw, const char *pw, int pwlen, int64_t 
 
       const int n2 = utf8_decode (pw + i, pwlen - i, &c2);
 
-      if ((n2 == 0) || (utf8_is_alpha (c2) == 0)) break;
+      if ((n2 == 0) || ((utf8_is_alpha (c2) == 0) && (utf8_is_mark (c2) == 0))) break;
 
       run++;
       i += n2;
@@ -176,7 +178,8 @@ void pcfg_multiword_train (pcfg_words_t *mw, const char *pw, int pwlen, int64_t 
 
 static int64_t word_count (pcfg_words_t *mw, const char *word, int len)
 {
-  char key[PCFG_MAXLINE];
+  /* Off the stack, for the reason above pcfg_multiword_train (). */
+  static _Thread_local char key[PCFG_MAXLINE];
 
   const int klen = mw_key (word, len, key, (int) sizeof (key));
 
@@ -194,7 +197,7 @@ size_t pcfg_multiword_bytes (const pcfg_words_t *mw)
   return hp_store_bytes (mw->words);
 }
 
-/* One word per line, which is what --multiword reads back. */
+/* One word per line, which is what --mw-file reads back. */
 typedef struct
 {
   FILE *f;
@@ -208,12 +211,17 @@ static void mw_dump_one (const char *val, int vlen, int64_t cnt, void *arg)
 
   if (cnt < d->min) return;
 
-  /* A word carrying a byte a reader breaks a line on cannot be written either. */
+  /* A word carrying a byte a reader breaks a line on cannot be written either.
+   * The same rule the terminal lists follow: 0x85 only outside UTF-8, where it
+   * is a latin-1 NEL rather than the continuation byte of an ordinary word. */
+  const bool val_utf8 = hp_is_utf8 (val, vlen);
+
   for (int i = 0; i < vlen; i++)
   {
     const unsigned char c = (unsigned char) val[i];
 
-    if ((c == '\n') || (c == '\r') || (c == 0x0b) || (c == 0x0c) || (c == 0x85)) return;
+    if ((c == '\n') || (c == '\r') || (c == 0x0b) || (c == 0x0c)) return;
+    if ((c == 0x85) && (val_utf8 == false)) return;
     if ((c >= 0x1c) && (c <= 0x1e)) return;
   }
 
@@ -239,9 +247,9 @@ int pcfg_multiword_save (pcfg_words_t *mw, const char *path, int64_t min_count)
 
   mw_dump_t d;
 
-  d.f   = f;
+  d.f = f;
   d.min = (min_count > 0) ? min_count : mw->threshold;
-  d.n   = 0;
+  d.n = 0;
 
   hp_store_foreach (mw->words, (uint8_t) 'W', 0, mw_dump_one, &d);
 
@@ -252,17 +260,50 @@ int pcfg_multiword_save (pcfg_words_t *mw, const char *path, int64_t min_count)
   return 0;
 }
 
+/*
+ * The cut walks characters, not bytes.
+ *
+ * pcfg_multiword_parse () gates on the codepoint count and then handed the byte length down
+ * here, where every bound - min_len, min_check_len - was compared against a byte offset. On a
+ * Cyrillic compound of eleven characters, twenty-two bytes, the front bound stopped at four
+ * bytes where it means four characters, the recursion gate fired at four characters where the
+ * caller's is eight, and every odd front sliced inside a character, so word_count () hashed a
+ * truncated sequence and the byte offset handed back cut the password mid-character.
+ */
+
 static int multiword_split (pcfg_words_t *mw, const char *s, int slen, int *splits, int *nsplits, int max)
 {
-  const int max_front = slen - mw->min_len;
+  /* Where each character starts, so a cut can only land on one and the index is the count. */
 
-  for (int front = max_front; front >= mw->min_len; front--)
+  int at[PCFG_MW_MAXCP + 1];
+
+  int ncp = 0;
+
+  for (int i = 0; (i < slen) && (ncp < PCFG_MW_MAXCP);)
   {
+    uint32_t cp;
+
+    const int adv = utf8_decode (s + i, slen - i, &cp);
+
+    if (adv == 0) break;
+
+    at[ncp++] = i;
+
+    i += adv;
+  }
+
+  at[ncp] = slen;
+
+  for (int fcp = ncp - mw->min_len; fcp >= mw->min_len; fcp--)
+  {
+    const int front = at[fcp];
+
     if (word_count (mw, s, front) < mw->threshold) continue;
 
     const int back = slen - front;
+    const int bcp = ncp - fcp;
 
-    if ((back >= mw->min_len) && (word_count (mw, s + front, back) >= mw->threshold))
+    if ((bcp >= mw->min_len) && (word_count (mw, s + front, back) >= mw->threshold))
     {
       if ((*nsplits + 2) > max) return 0;
 
@@ -272,7 +313,7 @@ static int multiword_split (pcfg_words_t *mw, const char *s, int slen, int *spli
       return 1;
     }
 
-    if (back >= mw->min_check_len)
+    if (bcp >= mw->min_check_len)
     {
       if ((*nsplits + 1) > max) return 0;
 
@@ -289,11 +330,28 @@ static int multiword_split (pcfg_words_t *mw, const char *s, int slen, int *spli
   return 0;
 }
 
+/* The shortest run worth offering to the splitter: two of the user's own shortest word. */
+
+int pcfg_multiword_min_split (const pcfg_words_t *mw)
+{
+  return (mw != NULL) ? mw->min_check_len : 0;
+}
+
 int pcfg_multiword_parse (pcfg_words_t *mw, const char *alpha, int alen, int *parts, int max_parts)
 {
   if ((mw == NULL) || (max_parts < 2)) return 0;
+
+  /* The bounds are a count of characters, because that is what the training side counts:
+   * pcfg_multiword_train () walks the run with utf8_decode () and compares the codepoints.
+   * Comparing bytes here meant a Cyrillic compound of eleven characters measured twenty-two
+   * and fell outside the maximum, and a Thai one of eight measured twenty-four - so no
+   * non-ASCII compound was ever offered a split. The pieces stay byte lengths: the caller
+   * slices the password with them. */
+
+  const int acp = utf8_cplen (alpha, alen);
+
   /* maximum included, as in training: there it is excluded here and included there */
-  if ((alen < mw->min_len) || (alen > mw->max_len)) return 0;
+  if ((acp < mw->min_len) || (acp > mw->max_len)) return 0;
 
   if (word_count (mw, alpha, alen) >= mw->threshold)
   {
@@ -302,7 +360,7 @@ int pcfg_multiword_parse (pcfg_words_t *mw, const char *alpha, int alen, int *pa
     return 1;
   }
 
-  if (alen < mw->min_check_len) return 0;
+  if (acp < mw->min_check_len) return 0;
 
   int nsplits = 0;
 

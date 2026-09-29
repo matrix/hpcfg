@@ -49,6 +49,49 @@ static void hp_note_total (uint8_t ty, uint8_t len, int64_t total)
   if (total > 0) g_total[ty][len] += total;
 }
 
+/* Whether every list a base structure names was actually written. g_total holds what each
+ * one was written out of, and the terminal pass fills it before the grammar pass runs. */
+
+static bool hp_structure_written (const char *v, int vlen)
+{
+  int at = 0;
+
+  while (at < vlen)
+  {
+    const unsigned char ty = (unsigned char) v[at++];
+
+    int num = 0;
+    int got = 0;
+
+    while ((at < vlen) && (v[at] >= '0') && (v[at] <= '9'))
+    {
+      /* Clamped inside the loop, not after it. The values reaching here are not all written
+       * by this run: hp_merge_rulesets bins the Grammar/grammar.txt of every input ruleset
+       * off disk, so the digit run is file-controlled, and a long one overflowed a signed
+       * int - undefined, and free to be folded away along with the range test below. */
+
+      if (num > 255)
+        num = 256;
+      else
+        num = (num * 10) + (v[at] - '0');
+
+      at++;
+      got = 1;
+    }
+
+    /* The escape names no list, and neither does a token the grammar spells without a
+     * number. Nothing to check for either. */
+
+    if (got == 0) continue;
+
+    if ((num < 0) || (num > 255)) return false;
+
+    if (g_total[ty][num] <= 0) return false;
+  }
+
+  return true;
+}
+
 int hp_write_totals (const char *outdir)
 {
   char path[PCFG_MAXPATH];
@@ -114,62 +157,6 @@ int64_t hp_read_total (const char *dir, uint8_t ty, uint8_t len)
   return out;
 }
 
-static bool hp_is_utf8 (const char *s, int n)
-{
-  for (int i = 0; i < n;)
-  {
-    const unsigned char c = (unsigned char) s[i];
-
-    int need;
-    uint32_t cp;
-
-    if (c < 0x80)
-    {
-      i++;
-      continue;
-    }
-    else if ((c & 0xe0) == 0xc0)
-    {
-      need = 1;
-      cp   = c & 0x1fu;
-    }
-    else if ((c & 0xf0) == 0xe0)
-    {
-      need = 2;
-      cp   = c & 0x0fu;
-    }
-    else if ((c & 0xf8) == 0xf0)
-    {
-      need = 3;
-      cp   = c & 0x07u;
-    }
-    else
-      return false;
-
-    if ((i + need) >= n) return false;
-
-    for (int j = 1; j <= need; j++)
-    {
-      const unsigned char t = (unsigned char) s[i + j];
-
-      if ((t & 0xc0) != 0x80) return false;
-
-      cp = (cp << 6) | (t & 0x3fu);
-    }
-
-    /* Overlong, out of range, or a surrogate: a strict decoder refuses all. */
-    if (need == 1 && cp < 0x80) return false;
-    if (need == 2 && cp < 0x800) return false;
-    if (need == 3 && cp < 0x10000) return false;
-    if (cp > 0x10ffff) return false;
-    if ((cp >= 0xd800) && (cp <= 0xdfff)) return false;
-
-    i += need + 1;
-  }
-
-  return true;
-}
-
 /* utf-8 or latin-1, whichever describes everything written so far. */
 const char *hp_encoding_name (void)
 {
@@ -182,14 +169,41 @@ static void hp_bin (uint8_t type, uint8_t len, const char *val, int vlen, int64_
 
   if (cnt < b->admit) return;
 
-  if ((g_utf8 == true) && (hp_is_utf8 (val, vlen) == false)) g_utf8 = false;
+  /* A structure whose list was filtered away is a structure that generates nothing. The
+   * terminals are written first, with --terminal-count-min applied. The grammar is written
+   * after, and used to name lists that pass had dropped. hashcat then counted them as
+   * "unusable dropped" and the mass they carried guessed nothing at all. */
 
-  /* A value the reader breaks a line on is not written, and leaves the total. */
+  if ((type == (uint8_t) 'G') && (hp_structure_written (val, vlen) == false)) return;
+
+  /* Asked once: the value does not change between the two questions, and this runs for
+   * every terminal on the write path. */
+
+  const bool val_utf8 = hp_is_utf8 (val, vlen);
+
+  if ((g_utf8 == true) && (val_utf8 == false)) g_utf8 = false;
+
+  /*
+   * A value the reader breaks a line on is not written, and leaves the total.
+   *
+   * 0x85 belongs in that set only when the value is not UTF-8, where it is a
+   * latin-1 NEL. Inside UTF-8 it is a continuation byte and nothing else: it
+   * ends the encoding of Cyrillic x, Polish a-ogonek, Greek upsilon, Arabic
+   * meem, A-ring, Devanagari a and Thai ho nokhuk, and refusing those values
+   * dropped 664 of the 15.050 terminals rockyou's non-ASCII lines produce -
+   * whole lists where the affected words were the only ones of their length.
+   * The codepoint U+0085 itself arrives as 0xc2 0x85 and is still refused,
+   * eight lines below. What the three readers actually break a line on is the
+   * newline alone: hashcat feed_pcfg.c walks to '\n', pcfg_cracker iterates
+   * the file in text mode, pcfg-go scans with bufio's ScanLines.
+   */
+
   for (int i = 0; i < vlen; i++)
   {
     const unsigned char c = (unsigned char) val[i];
 
-    if ((c == '\n') || (c == '\r') || (c == 0x0b) || (c == 0x0c) || (c == 0x85)) return;
+    if ((c == '\n') || (c == '\r') || (c == 0x0b) || (c == 0x0c)) return;
+    if ((c == 0x85) && (val_utf8 == false)) return;
     if ((c >= 0x1c) && (c <= 0x1e)) return;
 
     if ((c == 0xc2) && ((i + 1) < vlen) && ((unsigned char) val[i + 1] == 0x85)) return;
@@ -207,16 +221,16 @@ static void hp_bin (uint8_t type, uint8_t len, const char *val, int vlen, int64_
 
     if (nv == NULL) return;
 
-    l->v   = nv;
+    l->v = nv;
     l->cap = cap;
   }
 
-  l->v[l->n].val  = val;
+  l->v[l->n].val = val;
   l->v[l->n].vlen = vlen;
-  l->v[l->n].cnt  = cnt;
+  l->v[l->n].cnt = cnt;
   l->n++;
 
-  l->total += cnt;
+  l->total = hp_sat_add (l->total, cnt);
 }
 
 static int hp_cmp_desc (const void *a, const void *b)
@@ -239,6 +253,25 @@ int hp_write_one (const char *path, hp_list_t *l)
   if ((l->n == 0) || (l->total <= 0)) return 0;
 
   qsort (l->v, (size_t) l->n, sizeof (hp_entry_t), hp_cmp_desc);
+
+  /* The divisor is summed here, in double, rather than taken from l->total.
+   *
+   * l->total is an int64_t adding up int64_t counts, so it has a ceiling the corpus does
+   * not know about, and a weighted corpus can reach it. Saturating that sum stops it going
+   * negative - which is what silently dropped whole lists - but it does not make the list a
+   * distribution again: two counts that each sit at the ceiling divide by a total that also
+   * sits at the ceiling, and both come out at probability 1 on a list that sums to 2.
+   *
+   * A double carries only 53 bits of mantissa, so for a sum this large it is the ratios that
+   * survive and not the last digit. That is the right way round: the file holds ratios. Below
+   * 2^53, which is every ruleset anyone trains, the sum is exact and the bytes are the same
+   * ones l->total produced. */
+
+  double div = 0.0;
+
+  for (int i = 0; i < l->n; i++) div += (double) l->v[i].cnt;
+
+  if (div <= 0.0) return 0;
 
   FILE *f = fopen (path, "wb");
 
@@ -277,8 +310,8 @@ int hp_write_one (const char *path, hp_list_t *l)
 
     /* The size given has to be what is left of the buffer, not what this entry
      * might want: the compiler checks that claim and aborts rather than trust it. */
-    at += (size_t) snprintf (buf + at, bufsz - at, "\t%.17g\n",
-                             (double) l->v[i].cnt / (double) l->total);
+    at += (size_t) hp_fmt_prob (buf + at, bufsz - at,
+                                (double) l->v[i].cnt / div);
   }
 
   if (at > 0) fwrite (buf, 1, at, f);
@@ -304,20 +337,20 @@ typedef struct
   int rc;
   hp_mutex_t *mux;
   int64_t done, total; /* entries written, and entries to write */
-  volatile int stop;
+  int stop;            /* relaxed atomic, as in the trainer's reporter */
 } hp_jobs_t;
 
 static void *hp_write_reporter (void *arg)
 {
   hp_jobs_t *js = (hp_jobs_t *) arg;
 
-  const bool tty     = hp_stderr_is_tty ();
+  const bool tty = hp_stderr_is_tty ();
   const double every = (tty == true) ? 0.5 : 20.0;
-  const double t0    = hp_now ();
+  const double t0 = hp_now ();
 
   double last = t0;
 
-  while (js->stop == 0)
+  while (__atomic_load_n (&js->stop, __ATOMIC_RELAXED) == 0)
   {
     hp_sleep_ms (100);
 
@@ -438,38 +471,22 @@ static int hp_num_cmp (const void *a, const void *b)
   return (x > y) - (x < y);
 }
 
-/* The "<n>.txt" in a directory, as a JSON list in the order of the lengths. */
-static void hp_len_files (const char *outdir, const char *sub, char *out, size_t outn)
+/*
+ * The "<n>.txt" this run wrote for one type, as a JSON list in length order.
+ *
+ * From what was written, not from what the directory holds: training into a
+ * directory that already carries another corpus's ruleset left config.ini
+ * naming that corpus's lists - 94 of them for a model that reaches six - while
+ * totals.txt, built from the same record used here, named the right ones. The
+ * two manifests of one ruleset disagreed.
+ */
+static void hp_len_files (uint8_t ty, char *out, size_t outn)
 {
-  char path[PCFG_MAXPATH];
-
   int len[256];
   int n = 0;
 
-  snprintf (path, sizeof (path), "%s/%s", outdir, sub);
-
-  DIR *d = opendir (path);
-
-  if (d != NULL)
-  {
-    struct dirent *e;
-
-    while (((e = readdir (d)) != NULL) && (n < 256))
-    {
-      int v         = 0;
-      const char *s = e->d_name;
-
-      if ((s[0] < '0') || (s[0] > '9')) continue;
-
-      while ((*s >= '0') && (*s <= '9')) v = (v * 10) + (*s++ - '0');
-
-      if (strcmp (s, ".txt") != 0) continue;
-
-      len[n++] = v;
-    }
-
-    closedir (d);
-  }
+  for (int l = 0; (l < 256) && (n < 256); l++)
+    if (g_total[ty][l] != 0) len[n++] = l;
 
   qsort (len, (size_t) n, sizeof (int), hp_num_cmp);
 
@@ -565,7 +582,7 @@ int hp_write_config (const char *outdir, const char *infile, const char *version
 
   char files[8192];
 
-  hp_len_files (outdir, "Alpha", files, sizeof (files));
+  hp_len_files ((uint8_t) PCFG_ST_ALPHA, files, sizeof (files));
 
   fprintf (f, "[BASE_A]\n");
   fprintf (f, "name = A\n");
@@ -581,15 +598,16 @@ int hp_write_config (const char *outdir, const char *infile, const char *version
   const struct
   {
     const char *sect, *name, *dir, *comment;
+    char ty;
   } copy[] = {
-    { "BASE_D", "D", "Digits",   "(D)igit replacement for base structure. Aka pass12 = L4D2, so this is the D2"             },
-    { "BASE_O", "O", "Other",    "(O)ther character replacement for base structure. Aka pass$$ = L4S2, so this is the S2"   },
-    { "BASE_K", "K", "Keyboard", "(K)eyboard replacement for base structure. Aka test1qaz2wsx = L4K4K4, so this is the K4s" },
+    { "BASE_D", "D", "Digits",   "(D)igit replacement for base structure. Aka pass12 = L4D2, so this is the D2",             PCFG_ST_DIGIT    },
+    { "BASE_O", "O", "Other",    "(O)ther character replacement for base structure. Aka pass$$ = L4S2, so this is the S2",   PCFG_ST_OTHER    },
+    { "BASE_K", "K", "Keyboard", "(K)eyboard replacement for base structure. Aka test1qaz2wsx = L4K4K4, so this is the K4s", PCFG_ST_KEYBOARD },
   };
 
   for (size_t i = 0; i < (sizeof (copy) / sizeof (copy[0])); i++)
   {
-    hp_len_files (outdir, copy[i].dir, files, sizeof (files));
+    hp_len_files ((uint8_t) copy[i].ty, files, sizeof (files));
 
     fprintf (f, "[%s]\n", copy[i].sect);
     fprintf (f, "name = %s\n", copy[i].name);
@@ -621,10 +639,22 @@ int hp_write_config (const char *outdir, const char *infile, const char *version
     fprintf (f, "file_type = Flat\n");
     fprintf (f, "inject_type = Copy\n");
     fprintf (f, "is_terminal = True\n");
-    fprintf (f, "filenames = [\"1.txt\"]\n\n");
+
+    /* Every other section lists what was written. These two used to promise 1.txt whether or
+     * not the corpus had produced one, so a ruleset trained on passwords with no year and no
+     * context declared two files that are not there. The compat format writes both lists
+     * empty rather than not at all, so its readers never saw it, and hashcat does not open
+     * config.ini - which is why it went unnoticed rather than why it was harmless. */
+
+    char one[PCFG_MAXPATH];
+    struct stat sb;
+
+    snprintf (one, sizeof (one), "%s/%s/1.txt", outdir, flat[i].dir);
+
+    fprintf (f, "filenames = %s\n\n", (stat (one, &sb) == 0) ? "[\"1.txt\"]" : "[]");
   }
 
-  hp_len_files (outdir, "Capitalization", files, sizeof (files));
+  hp_len_files ((uint8_t) PCFG_ST_CASE, files, sizeof (files));
 
   fprintf (f, "[CAPITALIZATION]\n");
   fprintf (f, "name = C\n");
@@ -646,7 +676,7 @@ int hp_write_counts (const hp_store_t *st, const char *outdir, const hp_dir_t *d
   hp_bin_t b;
 
   b.admit = 0;
-  b.list  = (hp_list_t (*)[256]) calloc (256 * 256, sizeof (hp_list_t));
+  b.list = (hp_list_t (*)[256]) calloc (256 * 256, sizeof (hp_list_t));
 
   if (b.list == NULL) return 1;
 
@@ -718,7 +748,7 @@ int hp_merge_counts (char **parts, int nparts, const char *outdir,
   while (dirs[ndirs].dir != NULL) ndirs++;
 
   const double t0 = hp_now ();
-  const bool tty  = hp_stderr_is_tty ();
+  const bool tty = hp_stderr_is_tty ();
 
   double last = t0;
 
@@ -768,7 +798,7 @@ int hp_merge_counts (char **parts, int nparts, const char *outdir,
 
           line[n] = '\0';
 
-          /* The value comes first and may contain tabs; the count cannot. */
+          /* The value comes first and may contain tabs. The count cannot. */
           char *tab = strrchr (line, '\t');
 
           if (tab == NULL) continue;
@@ -805,7 +835,7 @@ int hp_merge_counts (char **parts, int nparts, const char *outdir,
       hp_bin_t b;
 
       b.admit = admit;
-      b.list  = (hp_list_t (*)[256]) calloc (256 * 256, sizeof (hp_list_t));
+      b.list = (hp_list_t (*)[256]) calloc (256 * 256, sizeof (hp_list_t));
 
       if (b.list == NULL)
       {
@@ -839,7 +869,7 @@ int hp_write_ruleset (const hp_store_t *st, const char *outdir,
   hp_bin_t b;
 
   b.admit = admit;
-  b.list  = (hp_list_t (*)[256]) calloc (256 * 256, sizeof (hp_list_t));
+  b.list = (hp_list_t (*)[256]) calloc (256 * 256, sizeof (hp_list_t));
 
   if (b.list == NULL) return 1;
 
@@ -914,7 +944,7 @@ int hp_write_ruleset (const hp_store_t *st, const char *outdir,
 
     for (int i = 1; i < nw; i++) hp_thread_join (th[i]);
 
-    js.stop = 1;
+    __atomic_store_n (&js.stop, 1, __ATOMIC_RELAXED);
 
     if (rt != NULL) hp_thread_join (rt);
 
@@ -1036,9 +1066,24 @@ static int hp_merge_lens (char **in, int nin, const hp_dir_t *d, int *len, int m
 
       int v = 0;
 
-      while ((*s >= '0') && (*s <= '9')) v = (v * 10) + (*s++ - '0');
+      /* Bounded as it is parsed. The names come off the disk of an input ruleset, so a
+       * hand-edited or foreign directory can carry any digit run. The value indexes
+       * b.list[type][len], which is 256 wide, and "9000000.txt" read two hundred megabytes
+       * past it. Clamping inside the loop also keeps the multiply from overflowing. */
+
+      while ((*s >= '0') && (*s <= '9'))
+      {
+        if (v > 255)
+          v = 256;
+        else
+          v = (v * 10) + (*s - '0');
+
+        s++;
+      }
 
       if (strcmp (s, ".txt") != 0) continue;
+
+      if (v > 255) continue; /* no list is named by a length no structure can hold */
 
       bool seen = false;
 
@@ -1191,7 +1236,7 @@ static hp_prince_t *hp_prince_load (const char *dir, size_t *out_n)
 
       if (nv == NULL) break;
 
-      ps   = nv;
+      ps = nv;
       pcap = c;
     }
 
@@ -1205,11 +1250,11 @@ static hp_prince_t *hp_prince_load (const char *dir, size_t *out_n)
 
       if (nv == NULL) break;
 
-      pr  = nv;
+      pr = nv;
       cap = c;
     }
 
-    pr[n].ty  = line[0];
+    pr[n].ty = line[0];
     pr[n].len = 0;
 
     for (const char *c = line + 1; (*c >= '0') && (*c <= '9'); c++)
@@ -1243,7 +1288,7 @@ static hp_prince_t *hp_prince_load (const char *dir, size_t *out_n)
 
 /* What this list was counted out of, or zero if the file does not say. A
  * capitalisation mask is counted once per alpha run, so it shares the run's
- * count; the prefixes and sensitive lists have none and fall back to solving. */
+ * count. The prefixes and sensitive lists have none and fall back to solving. */
 static double hp_prince_total (const hp_prince_t *pr, size_t n, char ty, int len)
 {
   if (pr == NULL) return 0.0;
@@ -1303,7 +1348,7 @@ static int64_t hp_levels_walk (const hp_merge_src_t *src, omen_t *om, int64_t *l
   }
 
   char *line = (char *) malloc (PCFG_MAXLINE + 64);
-  char *hex  = (char *) malloc (PCFG_MAXLINE);
+  char *hex = (char *) malloc (PCFG_MAXLINE);
 
   if ((line == NULL) || (hex == NULL))
   {
@@ -1328,7 +1373,7 @@ static int64_t hp_levels_walk (const hp_merge_src_t *src, omen_t *om, int64_t *l
 
     if (len <= 0) continue;
 
-    char *pw  = line;
+    char *pw = line;
     int64_t n = 1;
 
     if (src->weighted == true)
@@ -1358,7 +1403,7 @@ static int64_t hp_levels_walk (const hp_merge_src_t *src, omen_t *om, int64_t *l
 
         if (rl > 0)
         {
-          pw  = hex;
+          pw = hex;
           len = rl;
         }
       }
@@ -1384,11 +1429,16 @@ static int64_t hp_levels_walk (const hp_merge_src_t *src, omen_t *om, int64_t *l
   return seen;
 }
 
+/* 0 when the escape was merged, 1 when there was nothing to merge and the caller should
+ * carry one across, and -1 when the work was begun and could not be finished. The three
+ * used to be one: any failure read as "nothing to merge", so a write that could not be
+ * made carried the first ruleset's escape across and the run exited 0. */
 static int omen_merged (char **in, const double *weight, int nin, const char *outdir,
                         int64_t total_pw, const hp_merge_src_t *src)
 {
   /* The merged ruleset is written for whoever the merge was asked to write for. */
-  omen_t *om = omen_merge_counts (in, weight, nin, (src != NULL) && (src->compat == true));
+  omen_t *om = omen_merge_counts (in, weight, nin, (src != NULL) && (src->compat == true),
+                                  (src != NULL) && (src->cpcfg == true));
 
   if (om == NULL) return 1;
 
@@ -1406,7 +1456,7 @@ static int omen_merged (char **in, const double *weight, int nin, const char *ou
     {
       omen_free (om);
 
-      return 1;
+      return -1;
     }
 
     /* And the number it is a share of comes from the same pass. */
@@ -1442,17 +1492,16 @@ static int omen_merged (char **in, const double *weight, int nin, const char *ou
   {
     omen_free (om);
 
-    return 1;
+    return -1;
   }
 
-  const int rc = omen_save (om, path, lvl, OMEN_LVL_CNT,
-                            (total_pw > 0) ? total_pw : 0);
+  int rc = omen_save (om, path, lvl, OMEN_LVL_CNT, (total_pw > 0) ? total_pw : 0);
 
-  if (rc == 0) omen_write_counts (om, path);
+  if ((rc == 0) && (omen_write_counts (om, path) != 0)) rc = 1;
 
   omen_free (om);
 
-  return rc;
+  return (rc == 0) ? 0 : -1;
 }
 
 static bool hp_same_dir (const char *a, const char *b)
@@ -1507,7 +1556,7 @@ int hp_merge_rulesets (char **in, const double *weight, int nin, const char *out
       if (n <= 0)
       {
         fprintf (stderr, "hpcfg: %s/config.ini does not say how many passwords it was trained on, "
-                         "so its share cannot be worked out; give --weights\n",
+                         "so its share cannot be worked out; give --rulesets-merge-weights\n",
                  in[i]);
 
         free (wt);
@@ -1516,7 +1565,10 @@ int hp_merge_rulesets (char **in, const double *weight, int nin, const char *out
       }
 
       wt[i] = (double) n;
-      total_pw += n;
+      /* Saturating: two rulesets that each report a saturated count summed to a negative
+       * one, and signed overflow is undefined besides - the guard the caller applies to it
+       * is free to be folded away. */
+      total_pw = hp_sat_add (total_pw, n);
     }
 
     sum += wt[i];
@@ -1622,7 +1674,7 @@ int hp_merge_rulesets (char **in, const double *weight, int nin, const char *out
 
                 if (nv == NULL) break;
 
-                ps   = nv;
+                ps = nv;
                 pcap = cap;
               }
 
@@ -1679,7 +1731,7 @@ int hp_merge_rulesets (char **in, const double *weight, int nin, const char *out
 
             line[n] = '\0';
 
-            /* The value comes first and may contain tabs; the probability cannot. */
+            /* The value comes first and may contain tabs. The probability cannot. */
             char *tab_at = strrchr (line, '\t');
 
             if (tab_at == NULL) continue;
@@ -1760,10 +1812,18 @@ int hp_merge_rulesets (char **in, const double *weight, int nin, const char *out
 
   for (int i = 0; i < nin; i++) free (pr[i]);
 
-  /* The escape, merged where the counts are there and carried across where not. */
-  if ((rc == 0) && (omen_merged (in, weight, nin, outdir, total_pw, src) == 0))
+  /* The escape, merged where the counts are there and carried across where not. A failure
+   * to write it is neither: it ends the merge, because a ruleset whose escape was begun and
+   * not finished is not one anybody can read. */
+  const int omen_rc = (rc == 0) ? omen_merged (in, weight, nin, outdir, total_pw, src) : 1;
+
+  if ((rc == 0) && (omen_rc == 0))
   {
     fprintf (stderr, "hpcfg: OMEN merged from the counts of %d rulesets\n", nin);
+  }
+  else if ((rc == 0) && (omen_rc < 0))
+  {
+    rc = 1;
   }
   else if (rc == 0)
   {

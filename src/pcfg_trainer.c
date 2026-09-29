@@ -8,10 +8,10 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <unistd.h>
 
 #include "pcfg_trainer_utils.h"
@@ -25,13 +25,14 @@
  * are not counted at all rather than counted and thrown away. */
 static bool hp_no_structs = false;
 
-/* Set by --no-multiword: no run is ever split. The pass still runs, because it
+/* Set by --multiword-disable: no run is ever split. The pass still runs, because it
  * is also where the byte frequencies come from. */
 static bool hp_mw_off = false;
 
-/* Set from --save-sensitive: addresses and URLs are counted only when asked. */
+/* Set from --sensitive-enable: addresses and URLs are counted only when asked. */
 static bool hp_sensitive = false;
-static bool hp_compat    = false; /* write what only the other readers use */
+static bool hp_compat = false;  /* write what only the other readers use */
+static bool hp_enc_utf8 = true; /* the encoding the whole ruleset is declared in */
 
 #ifndef HP_FUSE_ALPHA
 #define HP_FUSE_ALPHA 1
@@ -67,7 +68,7 @@ static int hp_lower_and_mask (const char *in, int inlen, char *low, char *mask, 
 
     mask[mi++] = utf8_is_upper (cp) ? 'U' : 'L';
 
-    if (li < PCFG_MAXLINE - 4) li += utf8_encode (low + li, utf8_to_lower (cp));
+    if (li < PCFG_MAXLINE - 4) li += utf8_encode_width (low + li, utf8_to_lower (cp), adv);
 
     si += adv;
   }
@@ -96,7 +97,7 @@ static void hp_train_one (hp_store_t *st, hp_store_t *base, char *pw, int len, i
    * it on the way in, so its mass would go where nothing can guess. */
   if (hp_structure_fits (sects, nsects) == false) return;
 
-  (*pw_cnt) += n;
+  *pw_cnt = hp_sat_add (*pw_cnt, n);
 
   for (int i = 0; i < nsects; i++)
   {
@@ -124,7 +125,7 @@ static void hp_train_one (hp_store_t *st, hp_store_t *base, char *pw, int len, i
 
         if (adv == 0) break;
 
-        li += utf8_encode (low + li, utf8_to_lower (cp));
+        li += utf8_encode_width (low + li, utf8_to_lower (cp), adv);
         si += adv;
       }
 
@@ -156,7 +157,7 @@ static void hp_train_one (hp_store_t *st, hp_store_t *base, char *pw, int len, i
 
         if (adv == 0) break;
 
-        li += utf8_encode (low + li, utf8_to_lower (cp));
+        li += utf8_encode_width (low + li, utf8_to_lower (cp), adv);
         si += adv;
       }
 
@@ -209,16 +210,25 @@ typedef struct
   hp_store_t *base;
   pcfg_words_t *mw;
   omen_t *om;
-  off_t start, end;
+  int64_t start, end;
   int phase; /* 0 = words and byte frequencies, 1 = count, 2 = omen levels */
   int64_t byte_freq[256];
+  /* The same frequencies over the passwords that are strict UTF-8, kept beside the first so
+   * the alphabet can be built from whichever set the encoding label turns out to describe.
+   * The label is only known once phase 0 has counted the whole corpus, and the alphabet is
+   * built before phase 1 begins, so there is no pass in between to collect it. */
+  int64_t byte_freq_u8[256];
+  int64_t u8_hi;    /* passwords with a byte above 0x7f that decode as UTF-8 */
+  int64_t raw_hi;   /* and those that do not */
+  int64_t enc_drop; /* passwords refused for not matching the declared encoding */
+  bool drop_raw;    /* set for phases 1 and 2 when the label is utf-8 and the format is compat */
   int64_t lvl[OMEN_LVL_CNT];
   int64_t lines, pw_cnt;
   int64_t bad;   /* lines that were not a password, counted once, in phase 1 */
   int64_t junk;  /* lines the junk filter rejected, same pass */
   int64_t empty; /* lines with nothing on them */
   int failed;    /* this worker could not read its slice at all */
-  int64_t below; /* weighted lines below --min, or with no weight to read */
+  int64_t below; /* weighted lines below --count-min, or with no weight to read */
   int64_t pos;   /* how far it has read, for the report */
   int64_t nread; /* lines read in this phase, which is the rate worth showing */
 } hp_worker_t;
@@ -239,9 +249,9 @@ static void *hp_worker (void *arg)
     return NULL;
   }
 
-  char *line         = (char *) malloc (PCFG_MAXLINE + 64);
+  char *line = (char *) malloc (PCFG_MAXLINE + 64);
   unsigned char *tag = (unsigned char *) malloc (PCFG_MAXLINE);
-  char *lower        = (char *) malloc (PCFG_MAXLINE + 1);
+  char *lower = (char *) malloc (PCFG_MAXLINE + 1);
 
   if ((line == NULL) || (tag == NULL) || (lower == NULL))
   {
@@ -274,43 +284,78 @@ static void *hp_worker (void *arg)
 
   int64_t at = 0;
 
-#define HP_TAKE_LINE(OUT_LEN, OUT_RAW)                                   \
-  do                                                                     \
-  {                                                                      \
-    (OUT_LEN) = 0;                                                       \
-    (OUT_RAW) = 0;                                                       \
-    for (;;)                                                             \
-    {                                                                    \
-      if (rc >= rn)                                                      \
-      {                                                                  \
-        rc = 0;                                                          \
-        rn = fread (rbuf, 1, HP_READ_BLOCK, f);                          \
-        if (rn == 0) break;                                              \
-      }                                                                  \
-      const char *nl = (const char *) memchr (rbuf + rc, '\n', rn - rc); \
-      size_t take    = (nl != NULL) ? (size_t) (nl - (rbuf + rc)) + 1    \
-                                    : (rn - rc);                         \
-      if (((size_t) (OUT_LEN) + take) > (size_t) PCFG_MAXLINE + 63)      \
-        take = (size_t) PCFG_MAXLINE + 63 - (size_t) (OUT_LEN);          \
-      memcpy (line + (OUT_LEN), rbuf + rc, take);                        \
-      (OUT_LEN) += (int) take;                                           \
-      (OUT_RAW) += (int) take;                                           \
-      rc += take;                                                        \
-      if ((OUT_LEN) >= (int) (PCFG_MAXLINE + 63)) break;                 \
-      if (nl != NULL) break;                                             \
-    }                                                                    \
-    line[OUT_LEN] = '\0';                                                \
+#define HP_TAKE_LINE(OUT_LEN, OUT_RAW)                                    \
+  do                                                                      \
+  {                                                                       \
+    (OUT_LEN) = 0;                                                        \
+    (OUT_RAW) = 0;                                                        \
+    for (;;)                                                              \
+    {                                                                     \
+      if (rc >= rn)                                                       \
+      {                                                                   \
+        rc = 0;                                                           \
+        rn = fread (rbuf, 1, HP_READ_BLOCK, f);                           \
+        if (rn == 0) break;                                               \
+      }                                                                   \
+      const char *nl = (const char *) memchr (rbuf + rc, '\n', rn - rc);  \
+      const size_t want = (nl != NULL) ? (size_t) (nl - (rbuf + rc)) + 1  \
+                                       : (rn - rc);                       \
+      size_t take = want;                                                 \
+      if (((size_t) (OUT_LEN) + take) > (size_t) PCFG_MAXLINE + 63)       \
+        take = (size_t) PCFG_MAXLINE + 63 - (size_t) (OUT_LEN);           \
+      /* Whether this line's own newline came with it. Testing the fill   \
+       * instead read a line that ended exactly at the cap as one still   \
+       * running, and the swallow below then ate the line after it. */    \
+      const bool got_nl = (nl != NULL) && (take == want);                 \
+      memcpy (line + (OUT_LEN), rbuf + rc, take);                         \
+      (OUT_LEN) += (int) take;                                            \
+      (OUT_RAW) += (int) take;                                            \
+      rc += take;                                                         \
+      if (((OUT_LEN) >= (int) (PCFG_MAXLINE + 63)) && (got_nl == false))  \
+      {                                                                   \
+        /* Longer than the buffer holds. Swallow the rest of the line,    \
+         * counting its bytes: leaving them in front of the cursor read   \
+         * the tail back as a password of its own, and a corpus with one  \
+         * 65 KB line came out with a terminal nobody had typed. */       \
+        for (;;)                                                          \
+        {                                                                 \
+          if (rc >= rn)                                                   \
+          {                                                               \
+            rc = 0;                                                       \
+            rn = fread (rbuf, 1, HP_READ_BLOCK, f);                       \
+            if (rn == 0) break;                                           \
+          }                                                               \
+          const char *nl2 =                                               \
+              (const char *) memchr (rbuf + rc, '\n', rn - rc);           \
+          const size_t skip = (nl2 != NULL)                               \
+                                  ? (size_t) (nl2 - (rbuf + rc)) + 1      \
+                                  : (rn - rc);                            \
+          /* Clamped: a line larger than two gigabytes made this wrap     \
+           * negative, the cursor walked backwards, and every worker read \
+           * past its own range to the end of the file. */                \
+          if (skip > (size_t) (INT_MAX - (OUT_RAW)))                      \
+            (OUT_RAW) = INT_MAX;                                          \
+          else                                                            \
+            (OUT_RAW) += (int) skip;                                      \
+          rc += skip;                                                     \
+          if (nl2 != NULL) break;                                         \
+        }                                                                 \
+        break;                                                            \
+      }                                                                   \
+      if (got_nl == true) break;                                          \
+    }                                                                     \
+    line[OUT_LEN] = '\0';                                                 \
   } while (0)
 
-  /* Everything but the first range starts mid-line; that line belongs to the
+  /* Everything but the first range starts mid-line. That line belongs to the
    * range before, which reads past its own end to finish it. */
   if (w->start > 0)
   {
     int skip_len = 0, skip_raw = 0;
 
-    hp_fseek64 (f, (int64_t) w->start, SEEK_SET);
+    hp_fseek64 (f, w->start, SEEK_SET);
 
-    at = (int64_t) w->start;
+    at = w->start;
 
     HP_TAKE_LINE (skip_len, skip_raw);
 
@@ -321,7 +366,7 @@ static void *hp_worker (void *arg)
 
   for (;;)
   {
-    if (at > (int64_t) w->end) break;
+    if (at > w->end) break;
 
     int len = 0, raw = 0;
 
@@ -331,7 +376,7 @@ static void *hp_worker (void *arg)
 
     at += raw;
 
-    w->pos = at;
+    __atomic_store_n (&w->pos, at, __ATOMIC_RELAXED);
 
     while ((len > 0) && ((line[len - 1] == '\n') || (line[len - 1] == '\r'))) len--;
 
@@ -348,7 +393,7 @@ static void *hp_worker (void *arg)
       continue;
     }
 
-    char *pw  = line;
+    char *pw = line;
     int64_t n = 1;
 
     if (w->o->weighted == true)
@@ -364,7 +409,23 @@ static void *hp_worker (void *arg)
         continue;
       }
 
+      /* A count field that does not fit in the type is not a count of nine quintillion,
+       * it is a corrupt line, and strtoll () saturating rather than failing is what lets
+       * one of them poison the whole ruleset: two such lines sum to a negative total and
+       * every list they touch is dropped in silence. Read it the way a line with no
+       * count at all is read - not read. */
+
+      errno = 0;
+
       n = strtoll (pw, NULL, 10);
+
+      if (errno == ERANGE)
+      {
+        if (w->phase == 1) w->below++;
+
+        continue;
+      }
+
       pw += i + 1;
       len -= i + 1;
 
@@ -394,7 +455,7 @@ static void *hp_worker (void *arg)
 
         if (rl > 0)
         {
-          pw  = hexbuf;
+          pw = hexbuf;
           len = rl;
         }
       }
@@ -403,21 +464,69 @@ static void *hp_worker (void *arg)
     /* Counted in the counting pass only, so one line is not counted three times. */
     if (hp_is_password (pw, len) == false)
     {
-      if (w->phase == 1) w->bad += n;
+      if (w->phase == 1) w->bad = hp_sat_add (w->bad, n);
 
       continue;
     }
 
     if ((w->o->keep_junk == false) && (hp_is_junk (pw, len) == true))
     {
-      if (w->phase == 1) w->junk += n;
+      if (w->phase == 1) w->junk = hp_sat_add (w->junk, n);
+
+      continue;
+    }
+
+    /*
+     * pcfg_cracker reads a corpus under one encoding and refuses the password outright when it
+     * does not decode - it counts those in number_of_encoding_errors and the password reaches
+     * neither the grammar nor OMEN. A ruleset written for it has to be built the same way, or
+     * its guesser reads a UTF-8 terminal as latin-1 and re-emits it doubled: measured on the
+     * rockyou compat ruleset, 10.253 terminals came back out with bytes that match nothing.
+     *
+     * Only under --ruleset-format pcfg-cracker. The default format is hashcat's, and hashcat
+     * never opens config.ini and takes the terminal bytes literally.
+     */
+
+    if ((w->drop_raw == true) && (hp_is_utf8 (pw, len) == false))
+    {
+      if (w->phase == 1) w->enc_drop = hp_sat_add (w->enc_drop, n);
 
       continue;
     }
 
     if (w->phase == 0)
     {
-      for (int i = 0; i < len; i++) w->byte_freq[(unsigned char) pw[i]] += n;
+      /* Saturating here too. A wrapped negative frequency sorts below the zeros, so
+       * omen_build_alphabet () finds fewer than two live bytes, no context is counted, and
+       * the ruleset ships an M line pointing at an escape that does not exist. */
+
+      bool hi = false;
+
+      for (int i = 0; i < len; i++)
+        if ((unsigned char) pw[i] >= 0x80)
+        {
+          hi = true;
+          break;
+        }
+
+      const bool u8 = (hi == false) || (hp_is_utf8 (pw, len) == true);
+
+      if (hi == true)
+      {
+        if (u8 == true)
+          w->u8_hi = hp_sat_add (w->u8_hi, n);
+        else
+          w->raw_hi = hp_sat_add (w->raw_hi, n);
+      }
+
+      for (int i = 0; i < len; i++)
+      {
+        const unsigned char b = (unsigned char) pw[i];
+
+        w->byte_freq[b] = hp_sat_add (w->byte_freq[b], n);
+
+        if (u8 == true) w->byte_freq_u8[b] = hp_sat_add (w->byte_freq_u8[b], n);
+      }
 
       if (hp_mw_off == false) pcfg_multiword_train (w->mw, pw, len, n);
     }
@@ -431,10 +540,10 @@ static void *hp_worker (void *arg)
     {
       const int l = omen_level (w->om, pw, len);
 
-      if ((l >= 0) && (l < OMEN_LVL_CNT)) w->lvl[l] += n;
+      if ((l >= 0) && (l < OMEN_LVL_CNT)) w->lvl[l] = hp_sat_add (w->lvl[l], n);
     }
 
-    w->nread++;
+    __atomic_fetch_add (&w->nread, (int64_t) 1, __ATOMIC_RELAXED);
   }
 
 done:
@@ -462,7 +571,7 @@ static const hp_dir_t dirs[] = {
   { PCFG_ST_EMAIL,    "Emails",         true,  "email_providers.txt"  },
   { PCFG_ST_WEBSITE,  "Websites",       true,  "website_hosts.txt"    },
   { HP_TY_WEBPFX,     "Websites",       true,  "website_prefixes.txt" },
-  /* Written only when --save-sensitive asked: otherwise nothing is counted. */
+  /* Written only when --sensitive-enable asked: otherwise nothing is counted. */
   { HP_TY_FULLMAIL,   "Emails",         true,  "full_emails.txt"      },
   { HP_TY_FULLURL,    "Websites",       true,  "website_urls.txt"     },
   { 0,                NULL,             false, NULL                   }
@@ -519,7 +628,7 @@ typedef struct
   int nw, phase, slice, nslice;
   int64_t base, span; /* bytes done by earlier slices, and the whole file */
   size_t budget;
-  volatile int stop;
+  int stop; /* relaxed atomic: written once by the caller, polled by the reporter */
 } hp_report_t;
 
 static void hp_fmt_time (double sec, char *out, size_t n)
@@ -534,6 +643,25 @@ static void hp_fmt_time (double sec, char *out, size_t n)
     snprintf (out, n, "%lds", t);
 }
 
+/* A training that cannot finish writing has not made a ruleset, and what it did write is
+ * debris: some of the lists and none of the rest. Left there it would be read as a ruleset
+ * by anything that opens the files the grammar names, and it would refuse the next attempt
+ * for a directory that exists. The run takes its own work back and leaves the directory
+ * empty, which is how it found it. */
+static int hp_unfinished (const char *outdir)
+{
+  if (outdir == NULL) return 1;
+
+  hp_rmtree (outdir);
+  hp_mkdir (outdir);
+
+  fprintf (stderr, "hpcfg: the ruleset was not finished, so what had been written in \"%s\" "
+                   "was removed and the directory left empty\n",
+           outdir);
+
+  return 1;
+}
+
 /* Everything the run is holding, not just the counting table. */
 static size_t hp_live_bytes (const hp_store_t *st, const pcfg_words_t *mw, const omen_t *om)
 {
@@ -543,31 +671,42 @@ static size_t hp_live_bytes (const hp_store_t *st, const pcfg_words_t *mw, const
 #define HP_COL 16 /* the longest phase name, "grammar and omen"; the rest lines up after it */
 
 static double hp_report_last = 0.0;
-static double hp_started     = 0.0; /* when the run began, for the elapsed column */
+static double hp_started = 0.0; /* when the run began, for the elapsed column */
 
 /* To the millisecond: a pass that takes a quarter of a second is not "0 seconds",
  * and a difference of a few hundred between two runs is the whole of what a
  * timing comparison has to go on. */
 static const char *hp_secs (double sec, char *out, size_t n)
 {
-  if (sec < 0.0) sec = 0.0;
+  /* Held on the double and at both ends, for the reason the next function gives. */
+  const double v = ((sec >= 0.0) && (sec < 1e9)) ? sec : 0.0;
 
-  const long t = (long) sec;
+  const long t = (long) v;
 
   if (t >= 3600)
     snprintf (out, n, "%ld hours %ld minutes %.3f seconds", t / 3600, (t % 3600) / 60,
-              sec - (double) ((t / 60) * 60));
+              v - (double) ((t / 60) * 60));
   else if (t >= 60)
-    snprintf (out, n, "%ld minutes %.3f seconds", t / 60, sec - (double) ((t / 60) * 60));
+    snprintf (out, n, "%ld minutes %.3f seconds", t / 60, v - (double) ((t / 60) * 60));
   else
-    snprintf (out, n, "%.3f seconds", sec);
+    snprintf (out, n, "%.3f seconds", v);
 
   return out;
 }
 
 static const char *hp_clock (double sec, char *out, size_t n)
 {
-  const long t = (long) ((sec < 0.0) ? 0.0 : sec);
+  /* A NaN is neither below zero nor above it, so it would pass a one-sided guard and the
+   * cast of one is any value at all. Held on the double, before the cast. */
+  const double v = ((sec >= 0.0) && (sec < 1e9)) ? sec : 0.0;
+
+  long t = (long) v;
+
+  /* The column is eight characters wide, so a run past a hundred hours shows the hundred
+   * it passed rather than pushing through the side of the buffer. Both ends are held,
+   * because a NaN is neither below zero nor above it and the cast of one is anything. */
+  if (t < 0) t = 0;
+  if (t > 359999) t = 359999;
 
   if (t >= 3600)
     snprintf (out, n, "%ld:%02ld:%02ld", t / 3600, (t % 3600) / 60, t % 60);
@@ -581,12 +720,12 @@ static void *hp_reporter (void *arg)
 {
   hp_report_t *r = (hp_report_t *) arg;
 
-  const double t0    = hp_now ();
-  const bool tty     = hp_stderr_is_tty ();
+  const double t0 = hp_now ();
+  const bool tty = hp_stderr_is_tty ();
   const double every = (tty == true) ? 0.5 : 20.0;
   const int64_t span = (r->span > 0) ? r->span : 1;
 
-  while (r->stop == 0)
+  while (__atomic_load_n (&r->stop, __ATOMIC_RELAXED) == 0)
   {
     hp_sleep_ms (100);
 
@@ -600,7 +739,7 @@ static void *hp_reporter (void *arg)
 
     int64_t done = r->base;
 
-    for (int i = 0; i < r->nw; i++) done += r->w[i].pos - r->w[i].start;
+    for (int i = 0; i < r->nw; i++) done += __atomic_load_n (&r->w[i].pos, __ATOMIC_RELAXED) - r->w[i].start;
 
     if (done < 0) done = 0;
     if (done > span) done = span;
@@ -633,7 +772,7 @@ static void *hp_reporter (void *arg)
 
     int64_t nread = 0;
 
-    for (int i = 0; i < r->nw; i++) nread += r->w[i].nread;
+    for (int i = 0; i < r->nw; i++) nread += __atomic_load_n (&r->w[i].nread, __ATOMIC_RELAXED);
 
     const double lps = (el > 0.0) ? ((double) nread / el) : 0.0;
 
@@ -642,7 +781,7 @@ static void *hp_reporter (void *arg)
     hp_clock (now - hp_started, clk, sizeof (clk));
 
     /* On a terminal the line is rewritten in place and padded over the one
-     * before; in a log it is a line, and a line does not end in spaces. */
+     * before. In a log it is a line, and a line does not end in spaces. */
     fprintf (stderr, "hpcfg: %-*s (%d of 3) %3.0f%%, %.2f M lines/s%s, %s, ETA %s%s",
              HP_COL, hp_phase_name (r->phase), hp_phase_no (r->phase),
              ((double) done / (double) span) * 100.0, lps / 1000000.0, mem, clk, eta,
@@ -654,28 +793,28 @@ static void *hp_reporter (void *arg)
   return NULL;
 }
 
-/* One phase over a slice of the file, on `nw` workers; the whole file is slice 0
+/* One phase over a slice of the file, on `nw` workers. The whole file is slice 0
  * of 1. Non-zero when a worker could not read its slice, which makes it a lie. */
-static int hp_phase_slice (hp_worker_t *w, int nw, int phase, off_t size, int slice, int nslice)
+static int hp_phase_slice (hp_worker_t *w, int nw, int phase, int64_t size, int slice, int nslice)
 {
   const double t0 = hp_now ();
 
-  const off_t lo = (off_t) ((double) size * (double) slice / (double) nslice);
-  const off_t hi = (off_t) ((double) size * (double) (slice + 1) / (double) nslice);
-  const off_t sp = hi - lo;
+  const int64_t lo = (int64_t) ((double) size * (double) slice / (double) nslice);
+  const int64_t hi = (int64_t) ((double) size * (double) (slice + 1) / (double) nslice);
+  const int64_t sp = hi - lo;
 
   hp_thread_t *th[256];
 
   for (int i = 0; i < nw; i++)
   {
     w[i].phase = phase;
-    w[i].start = lo + (off_t) ((double) sp * (double) i / (double) nw);
-    w[i].end   = lo + (off_t) ((double) sp * (double) (i + 1) / (double) nw);
+    w[i].start = lo + (int64_t) ((double) sp * (double) i / (double) nw);
+    w[i].end = lo + (int64_t) ((double) sp * (double) (i + 1) / (double) nw);
   }
 
   for (int i = 0; i < nw; i++)
   {
-    w[i].pos   = w[i].start;
+    w[i].pos = w[i].start;
     w[i].nread = 0;
   }
 
@@ -683,16 +822,16 @@ static int hp_phase_slice (hp_worker_t *w, int nw, int phase, off_t size, int sl
 
   memset (&rep, 0, sizeof (rep));
 
-  rep.w      = w;
-  rep.st     = w[0].st;
-  rep.mw     = w[0].mw;
-  rep.om     = w[0].om;
-  rep.nw     = nw;
-  rep.phase  = phase;
-  rep.slice  = slice;
+  rep.w = w;
+  rep.st = w[0].st;
+  rep.mw = w[0].mw;
+  rep.om = w[0].om;
+  rep.nw = nw;
+  rep.phase = phase;
+  rep.slice = slice;
   rep.nslice = nslice;
-  rep.base   = (int64_t) lo;
-  rep.span   = (int64_t) size;
+  rep.base = (int64_t) lo;
+  rep.span = (int64_t) size;
   rep.budget = w[0].o->budget;
 
   /* Without this only a pass long enough to print a progress line says it started. */
@@ -713,7 +852,7 @@ static int hp_phase_slice (hp_worker_t *w, int nw, int phase, off_t size, int sl
 
   for (int i = 1; i < nw; i++) hp_thread_join (th[i]);
 
-  rep.stop = 1;
+  __atomic_store_n (&rep.stop, 1, __ATOMIC_RELAXED);
 
   if (rt != NULL) hp_thread_join (rt);
 
@@ -730,7 +869,7 @@ static int hp_phase_slice (hp_worker_t *w, int nw, int phase, off_t size, int sl
     return 1;
   }
 
-  /* Counting prints one line for all its slices; without this the single-slice
+  /* Counting prints one line for all its slices. Without this the single-slice
    * case prints that same line twice. */
   if ((hp_timing == true) && (nslice == 1) && (phase != 1))
   {
@@ -743,7 +882,7 @@ static int hp_phase_slice (hp_worker_t *w, int nw, int phase, off_t size, int sl
   return 0;
 }
 
-static int hp_phase (hp_worker_t *w, int nw, int phase, off_t size)
+static int hp_phase (hp_worker_t *w, int nw, int phase, int64_t size)
 {
   return hp_phase_slice (w, nw, phase, size, 0, 1);
 }
@@ -756,12 +895,12 @@ static void hp_base_merge (uint8_t type, uint8_t len, const char *val, int vlen,
 static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 {
   hp_started = hp_now ();
-  hp_timing  = o->verbose;
+  hp_timing = o->verbose;
 
   hp_no_structs = (o->coverage == 0.0);
-  hp_sensitive  = o->sensitive;
-  hp_compat     = (o->format == HP_FMT_CRACKER);
-  hp_mw_off     = o->mw_off;
+  hp_sensitive = o->sensitive;
+  hp_compat = (o->format == HP_FMT_CRACKER);
+  hp_mw_off = o->mw_off;
 
   /* stdin cannot be walked three times, so it is spooled and cut from that. */
   if (strcmp (o->infile, "-") == 0)
@@ -786,15 +925,13 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
     o->infile = spoolpath;
   }
 
-  struct stat sb;
+  const int64_t fsize = hp_file_size64 (o->infile);
 
-  if (stat (o->infile, &sb) != 0)
+  if (fsize < 0)
   {
-    fprintf (stderr, "hpcfg: cannot read \"%s\"\n", o->infile);
+    fprintf (stderr, "hpcfg: cannot read \"%s\": %s\n", o->infile, strerror (errno));
     return 1;
   }
-
-  const off_t fsize = sb.st_size;
 
   int nw = (o->threads > 0) ? o->threads : hp_cpu_count ();
 
@@ -804,7 +941,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
   /* Ranges have to be wider than a line. */
   const int64_t min_span = 64 * 1024;
 
-  while ((nw > 1) && ((int64_t) fsize / nw) < min_span) nw--;
+  while ((nw > 1) && (fsize / nw) < min_span) nw--;
 
   /* A shard reserves a whole block before it holds one entry, so the block falls
    * as the shards rise. */
@@ -870,7 +1007,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
   pcfg_words_t *mw = pcfg_multiword_init ((o->mw_thr > 0) ? o->mw_thr : 5,
                                           (o->mw_min > 0) ? o->mw_min : 4,
                                           (o->mw_max > 0) ? o->mw_max : 21);
-  omen_t *om       = omen_new (o->ngram, o->alpha);
+  omen_t *om = omen_new (o->ngram, o->alpha);
 
   omen_workers (om, nw);
   omen_ks_max (om, (o->ks_max > 0) ? o->ks_max : 0);
@@ -879,15 +1016,12 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
   pcfg_multiword_account (mw, &mem_unspill);
 
   omen_compat (om, o->format == HP_FMT_CRACKER);
+  omen_cpcfg (om, o->format == HP_FMT_CPCFG);
 
   hp_words = mw;
 
-  /* A dictionary, read before the corpus and single threaded. */
-  if ((o->dict != NULL) && (o->mw_off == true))
-  {
-    fprintf (stderr, "hpcfg: --multiword-disable and --mw-file ask for opposite things; the words are not read\n");
-  }
-
+  /* A dictionary, read before the corpus and single threaded. The two options cannot both
+   * be given: main () refuses the pair rather than reading the file and dropping it. */
   if ((o->dict != NULL) && (o->mw_off == false))
   {
     FILE *df = fopen (o->dict, "rb");
@@ -900,7 +1034,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
     }
 
     char *line = (char *) malloc (PCFG_MAXLINE + 64);
-    char *hex  = (char *) malloc (PCFG_MAXLINE);
+    char *hex = (char *) malloc (PCFG_MAXLINE);
 
     if ((line == NULL) || (hex == NULL))
     {
@@ -936,7 +1070,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
           if (rl > 0)
           {
-            pw  = hex;
+            pw = hex;
             len = rl;
           }
         }
@@ -964,11 +1098,11 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
   for (int i = 0; i < nw; i++)
   {
-    w[i].o    = o;
-    w[i].st   = st;
+    w[i].o = o;
+    w[i].st = st;
     w[i].base = wbase[i];
-    w[i].mw   = mw;
-    w[i].om   = om; /* NULL below if no alphabet could be built */
+    w[i].mw = mw;
+    w[i].om = om; /* NULL below if no alphabet could be built */
   }
 
   /* Three walks, each earning its place: the word set must be whole before a
@@ -1013,8 +1147,58 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
   memset (byte_freq, 0, sizeof (byte_freq));
 
+  /*
+   * Which encoding the ruleset will declare, and what that costs.
+   *
+   * pcfg_cracker settles this with chardet over a sample and then refuses every password that
+   * does not decode under the answer. hpcfg has the stronger signal already: it knows, per
+   * password, whether the bytes are strict UTF-8. Only the passwords carrying a byte above
+   * 0x7f can decide anything - an ASCII one is valid under either - so the verdict is taken
+   * over those alone, and a corpus with none of them is utf-8, which is what chardet's
+   * ascii-to-utf-8 override amounts to.
+   *
+   * Measured against chardet on four corpora, the two agree: rockyou (12.835 valid against
+   * 204 raw) utf-8 at confidence 0.99, a mixed corpus (1.800 against 60) utf-8, a latin-1 one
+   * (0 against 180) latin-1, a UTF-8 one utf-8.
+   */
+
+  {
+    int64_t u8_hi = 0, raw_hi = 0;
+
+    for (int i = 0; i < nw; i++)
+    {
+      u8_hi = hp_sat_add (u8_hi, w[i].u8_hi);
+      raw_hi = hp_sat_add (raw_hi, w[i].raw_hi);
+    }
+
+    hp_enc_utf8 = ((u8_hi > 0) && (u8_hi >= raw_hi)) || ((u8_hi == 0) && (raw_hi == 0));
+
+    /* Refusing is the compat format's business. hashcat never opens config.ini and reads the
+     * terminal bytes as they are, so the default format keeps everything. */
+
+    const bool drop = (hp_compat == true) && (hp_enc_utf8 == true) && (raw_hi > 0);
+
+    for (int i = 0; i < nw; i++) w[i].drop_raw = drop;
+
+    if (drop == true)
+      fprintf (stderr, "hpcfg: the corpus is utf-8, and pcfg-cracker reads one encoding for the whole "
+                       "ruleset, so the passwords that are not will be left out\n");
+  }
+
+  /* Each worker saturates its own, so the sum of them has to as well: a byte that two workers
+   * both pinned to the ceiling wrapped negative here, sorted below the bytes that were never
+   * seen, and left the OMEN alphabet without it. The same corpus then trained to a different
+   * ruleset depending only on --threads.
+   *
+   * And from the set the label describes: a password the ruleset refuses must not leave its
+   * bytes in the alphabet either, or the level files still carry them. */
+
   for (int i = 0; i < nw; i++)
-    for (int b = 0; b < 256; b++) byte_freq[b] += w[i].byte_freq[b];
+  {
+    const int64_t *src = (w[i].drop_raw == true) ? w[i].byte_freq_u8 : w[i].byte_freq;
+
+    for (int b = 0; b < 256; b++) byte_freq[b] = hp_sat_add (byte_freq[b], src[b]);
+  }
 
   /* The alphabet is the commonest bytes of what was read, so two chunks get
    * different ones and a password is skipped in one and counted in the other.
@@ -1037,10 +1221,26 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
     fprintf (stderr, "hpcfg: byte frequencies written to %s\n", o->freq_out);
   }
 
-  /* Asked for the shared state and nothing else: the corpus has been read. */
-  if (o->outdir == NULL) return 0;
+  /* Asked for the shared state and nothing else: the corpus has been read. What the
+   * counting built is no use to anyone now, and leaving it to the exit hides a real leak
+   * from anything that looks for one. */
+  if (o->outdir == NULL)
+  {
+    for (int i = 0; i < nw; i++)
+      if (wbase[i] != NULL) hp_store_free (wbase[i]);
 
-  bool omen_shared    = false;
+    free (wbase);
+    free (w);
+
+    omen_free (om);
+    pcfg_multiword_destroy (mw);
+    hp_store_free (base);
+    hp_store_free (st);
+
+    return 0;
+  }
+
+  bool omen_shared = false;
   bool omen_ok_shared = false;
 
   if (o->freq_in != NULL)
@@ -1088,12 +1288,12 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
       return 1;
     }
 
-    /* The alphabet comes from the shared frequencies; the counts are this chunk's. */
+    /* The alphabet comes from the shared frequencies. The counts are this chunk's. */
     const bool ok = (omen_build_alphabet (om, given) == 0);
 
     omen_note_freq (om, byte_freq);
 
-    omen_shared    = true;
+    omen_shared = true;
     omen_ok_shared = ok;
   }
 
@@ -1108,7 +1308,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
   /* Counting, in as many slices as the budget turns out to need. */
   int nslice = (o->budget != 0) ? 64 : 1;
 
-  while ((nslice > 1) && (((int64_t) fsize / nslice) < (min_span * (int64_t) nw))) nslice--;
+  while ((nslice > 1) && ((fsize / nslice) < (min_span * (int64_t) nw))) nslice--;
 
   char **parts = NULL;
   /* Working files, in a directory of their own that goes when they are summed. */
@@ -1142,7 +1342,17 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
     if (nparts == 0) hp_mkdir (scratch);
 
-    snprintf (dir, sizeof (dir), "%s/%d", scratch, nparts);
+    /* A path that does not fit is a path two spills would share, and the second would be
+     * read as the first. Refused rather than truncated. */
+    if (snprintf (dir, sizeof (dir), "%s/%d", scratch, nparts) >= (int) sizeof (dir))
+    {
+      fprintf (stderr, "hpcfg: the spill path under \"%s\" does not fit in %d characters\n",
+               scratch, (int) sizeof (dir));
+
+      hp_rmtree (scratch);
+
+      return 1;
+    }
 
     if (hp_write_counts (st, dir, dirs) != 0)
     {
@@ -1151,7 +1361,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
       return 1;
     }
 
-    parts           = (char **) realloc (parts, (size_t) (nparts + 1) * sizeof (char *));
+    parts = (char **) realloc (parts, (size_t) (nparts + 1) * sizeof (char *));
     parts[nparts++] = strdup (dir);
 
     char nb[32];
@@ -1161,7 +1371,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
     hp_store_free (st);
 
-    /* The table is gone and the ceiling knows it; the allocator is asked to
+    /* The table is gone and the ceiling knows it. The allocator is asked to
      * agree, or the resident size keeps every spill's pages. */
     hp_mem_release ();
 
@@ -1197,12 +1407,17 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
   if (omen_ok == true) omen_threaded (om, false);
 
   int64_t lines = 0, pw_cnt = 0, dropped = 0, junk = 0, below = 0, empty = 0;
+  int64_t enc_drop = 0;
 
   for (int i = 0; i < nw; i++)
   {
     lines += w[i].lines;
-    pw_cnt += w[i].pw_cnt;
+    /* Each worker saturated its own. Summing them with a plain add put the total back
+     * where it started, and the guard below then read the wrap as "no password was
+     * counted" - the same corpus succeeded or failed on the thread count alone. */
+    pw_cnt = hp_sat_add (pw_cnt, w[i].pw_cnt);
     dropped += w[i].bad;
+    enc_drop = hp_sat_add (enc_drop, w[i].enc_drop);
     junk += w[i].junk;
     below += w[i].below;
     empty += w[i].empty;
@@ -1219,7 +1434,10 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
     if (hp_phase (w, nw, 2, fsize) != 0) return 1;
 
     for (int i = 0; i < nw; i++)
-      for (int l = 0; l < OMEN_LVL_CNT; l++) lvl_counts[l] += w[i].lvl[l];
+      /* Saturating for the same reason byte_freq is: the workers already are. */
+
+      for (int l = 0; l < OMEN_LVL_CNT; l++)
+        lvl_counts[l] = hp_sat_add (lvl_counts[l], w[i].lvl[l]);
   }
 
   free (w);
@@ -1227,14 +1445,17 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
   char n1[32], n2[32], n3[32], n4[32];
 
   /* The numbers carry commas of their own, so a comma between fields would not read. */
-  if ((dropped + junk + below + empty) > 0)
+  if ((dropped + junk + below + empty + enc_drop) > 0)
   {
     char d1[32], d2[32], d3[32];
 
-    fprintf (stderr, "hpcfg: %s lines not counted:", hp_group (dropped + junk + below + empty, d1, sizeof (d1)));
+    fprintf (stderr, "hpcfg: %s lines not counted:", hp_group (dropped + junk + below + empty + enc_drop, d1, sizeof (d1)));
 
     if (empty > 0) fprintf (stderr, " %s empty", hp_group (empty, d2, sizeof (d2)));
     if (dropped > 0) fprintf (stderr, "%s %s not passwords", (empty > 0) ? "," : "", hp_group (dropped, d2, sizeof (d2)));
+    if (enc_drop > 0)
+      fprintf (stderr, "%s %s not utf-8, which is the one encoding the compat format declares",
+               ((empty > 0) || (dropped > 0)) ? "," : "", hp_group (enc_drop, d3, sizeof (d3)));
     if (junk > 0) fprintf (stderr, "%s %s taken for hashes, keys or tokens (--df-disable keeps them)",
                            ((empty > 0) || (dropped > 0)) ? "," : "", hp_group (junk, d3, sizeof (d3)));
     if (below > 0) fprintf (stderr, "%s %s below the weight asked for",
@@ -1279,12 +1500,12 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
     hp_rmtree (scratch);
 
-    return 1;
+    goto fail;
   }
 
   char path[PCFG_MAXPATH];
 
-  if (hp_mkdir (o->outdir) != 0) return 1;
+  if (hp_mkdir (o->outdir) != 0) goto fail;
 
   const double tw = hp_now ();
 
@@ -1294,7 +1515,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
     {
       hp_rmtree (scratch);
 
-      return 1;
+      goto unfinished;
     }
   }
   else
@@ -1303,16 +1524,26 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
     if (nparts == 0) hp_mkdir (scratch);
 
-    snprintf (dir, sizeof (dir), "%s/%d", scratch, nparts);
+    /* A path that does not fit is a path two spills would share, and the second would be
+     * read as the first. Refused rather than truncated. */
+    if (snprintf (dir, sizeof (dir), "%s/%d", scratch, nparts) >= (int) sizeof (dir))
+    {
+      fprintf (stderr, "hpcfg: the spill path under \"%s\" does not fit in %d characters\n",
+               scratch, (int) sizeof (dir));
+
+      hp_rmtree (scratch);
+
+      goto fail;
+    }
 
     if (hp_write_counts (st, dir, dirs) != 0)
     {
       hp_rmtree (scratch);
 
-      return 1;
+      goto unfinished;
     }
 
-    parts           = (char **) realloc (parts, (size_t) (nparts + 1) * sizeof (char *));
+    parts = (char **) realloc (parts, (size_t) (nparts + 1) * sizeof (char *));
     parts[nparts++] = strdup (dir);
 
     fprintf (stderr, "hpcfg: merging %d spills\n", nparts);
@@ -1321,7 +1552,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
     {
       hp_rmtree (scratch);
 
-      return 1;
+      goto unfinished;
     }
 
     for (int i = 0; i < nparts; i++)
@@ -1330,6 +1561,8 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
     }
 
     free (parts);
+
+    parts = NULL;
 
     hp_rmtree (scratch);
   }
@@ -1356,7 +1589,49 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
     }
   }
 
-  if (hp_write_ruleset (base, o->outdir, (hp_compat == true) ? gdir : gdir_min, 0, nw) != 0) return 1;
+  /* Nothing was counted, so there is no grammar to write, and a directory holding
+   * config.ini and totals.txt is not a ruleset: hashcat refuses it with "cannot read
+   * Grammar/grammar.txt". Writing that and exiting 0 says the training worked. It did
+   * not, and the corpus is the reason - every line was empty, or filtered, or carried
+   * a weight the type could not hold. Say so, and fail. */
+
+  if (pw_cnt <= 0)
+  {
+    fprintf (stderr, "hpcfg: no password was counted, so there is no grammar to write "
+                     "and nothing would be able to read \"%s\". Check the corpus, the "
+                     "separator of --weighted, and --count-min\n",
+             o->outdir);
+
+    goto unfinished;
+  }
+
+  if (hp_write_ruleset (base, o->outdir, (hp_compat == true) ? gdir : gdir_min, 0, nw) != 0)
+    goto unfinished;
+
+  /* A ruleset without a grammar is not a ruleset: it is the first file every reader opens,
+   * and one that ends without it has produced a directory nobody can load. The writer skips
+   * a directory whose list is empty, which is right for Years or Context and wrong for this
+   * one, and the list is emptied whenever the filters take every terminal a structure names.
+   * Checked on the disk rather than on the counters, so that a directory taken away while
+   * the run was writing it is caught by the same test. */
+  {
+    char gpath[PCFG_MAXPATH];
+
+    snprintf (gpath, sizeof (gpath), "%s/Grammar/grammar.txt", o->outdir);
+
+    if (hp_file_size64 (gpath) <= 0)
+    {
+      /* What was written is not a ruleset, and leaving it there would refuse the next
+       * attempt for a directory that exists. The run made it, so the run takes it back. */
+      fprintf (stderr, "hpcfg: no base structure survived, so \"%s\" would carry no grammar and "
+                       "no reader could open it. --terminal-count-min and --admission-min drop "
+                       "the terminals a structure names, and a structure that names none is "
+                       "dropped with them\n",
+               o->outdir);
+
+      goto unfinished;
+    }
+  }
 
   if (omen_ok == true)
   {
@@ -1374,10 +1649,10 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
     snprintf (path, sizeof (path), "%s/Omen", o->outdir);
 
-    if (hp_mkdir (path) != 0) return 1;
+    if (hp_mkdir (path) != 0) goto unfinished;
 
-    if (omen_save (om, path, lvl_counts, OMEN_LVL_CNT, pw_cnt) != 0) return 1;
-    if (omen_write_counts (om, path) != 0) return 1;
+    if (omen_save (om, path, lvl_counts, OMEN_LVL_CNT, pw_cnt) != 0) goto unfinished;
+    if (omen_write_counts (om, path) != 0) goto unfinished;
 
     /* On a large model the keyspace walk is the one part that is not linear. */
     if (hp_timing == true)
@@ -1397,7 +1672,7 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
   /* Last, because it describes the directory: after a spill, what it names is
    * only settled here. */
-  if (hp_write_totals (o->outdir) != 0) return 1;
+  if (hp_write_totals (o->outdir) != 0) goto unfinished;
 
   /* Four lists pcfg_cracker opens whether or not they hold anything. */
   if (hp_compat == true)
@@ -1417,18 +1692,33 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
 
       if (slash != NULL) *slash = 0;
 
-      hp_mkdir (dir);
+      if (hp_mkdir (dir) != 0) goto unfinished;
 
       FILE *tf = fopen (path, "ab");
 
-      if (tf != NULL) hp_fclose_w (tf, path);
+      /* Four files pcfg_cracker opens whether or not they hold anything, so a ruleset that
+       * could not make one of them is a ruleset it will not load. Both answers were thrown
+       * away here: the directory that could not be made, and the file that did not close. */
+      if (tf == NULL)
+      {
+        fprintf (stderr, "hpcfg: cannot create \"%s\": %s\n", path, strerror (errno));
+
+        goto unfinished;
+      }
+
+      if (hp_fclose_w (tf, path) != 0) goto unfinished;
     }
   }
 
   /* The readers' index of the directory, and where a merge finds what the ruleset
    * was trained on. hashcat never opens it, but every format writes it. */
-  if (hp_write_config (o->outdir, o->infile, HP_VERSION, hp_compat, pw_cnt, dropped,
-                       o->comments, o->encoding) != 0) return 1;
+  /* number_of_encoding_errors means what its name says: the passwords left out for not being
+   * the encoding the ruleset declares. It used to be handed the count of lines that were not
+   * passwords at all, which is a different number with a different meaning. */
+
+  if (hp_write_config (o->outdir, o->infile, HP_VERSION, hp_compat, pw_cnt, enc_drop,
+                       o->comments, o->encoding) != 0)
+    goto unfinished;
 
   omen_free (om);
   pcfg_multiword_destroy (mw);
@@ -1436,6 +1726,29 @@ static int hp_train_run (hp_opts_t *o, char *spoolpath, size_t spoolsz)
   hp_store_free (base);
 
   return 0;
+
+  /* From the write on, the run still owns four tables and the list of spills, and every
+   * way out is an error. They are given back here rather than at seventeen returns. */
+
+unfinished:
+
+  hp_unfinished (o->outdir);
+
+fail:
+
+  if (parts != NULL)
+  {
+    for (int i = 0; i < nparts; i++) free (parts[i]);
+
+    free (parts);
+  }
+
+  omen_free (om);
+  pcfg_multiword_destroy (mw);
+  hp_store_free (st);
+  hp_store_free (base);
+
+  return 1;
 }
 
 /* The spool is a whole copy of what came in on stdin, and the run has thirty-odd
@@ -1495,7 +1808,7 @@ int pcfg_merge (char **in, int nin, const char *wspec, hp_opts_t *o)
       if ((end == at) || (v <= 0.0))
       {
         fprintf (stderr, "hpcfg: --rulesets-merge-weights takes colon separated numbers above zero, one per "
-                         "--merge, as in 2:1\n");
+                         "--rulesets-merge, as in 2:1\n");
 
         return 1;
       }
@@ -1546,12 +1859,13 @@ int pcfg_merge (char **in, int nin, const char *wspec, hp_opts_t *o)
 
   hp_merge_src_t src;
 
-  src.corpus    = o->infile;
-  src.weighted  = o->weighted;
-  src.sep       = o->sep;
+  src.corpus = o->infile;
+  src.weighted = o->weighted;
+  src.sep = o->sep;
   src.keep_junk = o->keep_junk;
-  src.mincount  = o->mincount;
-  src.compat    = (o->format == HP_FMT_CRACKER);
+  src.mincount = o->mincount;
+  src.compat = (o->format == HP_FMT_CRACKER);
+  src.cpcfg = (o->format == HP_FMT_CPCFG);
 
   return hp_merge_rulesets (merge, (wspec != NULL) ? w : NULL, nmerge, o->outdir,
                             dirs, gdir, o->admit, &src);

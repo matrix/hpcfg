@@ -5,16 +5,22 @@
  * Look at the ruleset instead of trusting it.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
+#include <math.h>
 
 #include "pcfg_common.h"
 #include "pcfg_ruleset_inspect.h"
 #include "pcfg_platform.h"
 
 #define INS_MAXLIST 256
+
+/* One bin a bit of -log2(p), which is the cost a reader charges an entry, and one
+ * over the top for everything dearer than the last. A reader that quantises finer
+ * than a bit takes the same shape scaled, so the bins are kept raw here. */
+#define INS_COSTBINS 65
 
 typedef struct
 {
@@ -24,6 +30,11 @@ typedef struct
   int bad_byte; /* entries carrying a byte the format cannot transport */
   int loaded;
 
+  /* What the list costs a reader that keeps only the entries at or under a ceiling:
+   * how many there are at each cost, and how many bytes of value they carry. The
+   * second is what sizes a buffer, and it is not the first times a length: a list
+   * of one length still varies once the values are utf-8. */
+
   /* For the report: what this list most likely contributes, and of what mass. */
   char top[128];
   double top_p;
@@ -31,6 +42,15 @@ typedef struct
 } ins_list_t;
 
 static ins_list_t lists[128][INS_MAXLIST]; /* [token letter][length] */
+
+/* The cost histogram of the ruleset list_get () is caching, accumulated as the entries are
+ * read. It used to be a pair of 65 entry tables inside every ins_list_t, which nothing ever
+ * read per list - the one reader summed all 32.768 of them into this same pair before
+ * printing - and it took the zero-fill this binary carries from 5.5 MB to 38.0 MB, paid by
+ * every hpcfg process whether it inspects anything or not. */
+
+static long ins_cost_n[INS_COSTBINS];
+static double ins_cost_b[INS_COSTBINS];
 
 static const char *ins_clock (double sec, char *out, size_t n)
 {
@@ -40,6 +60,22 @@ static const char *ins_clock (double sec, char *out, size_t n)
     snprintf (out, n, "%ld:%02ld:%02ld", t / 3600, (t % 3600) / 60, t % 60);
   else
     snprintf (out, n, "%02ld:%02ld", t / 60, t % 60);
+
+  return out;
+}
+
+/* Bytes the way a person reads them, so a column of them can be compared at a
+ * glance. Three digits and a unit, which is enough to tell 4 GiB from 5. */
+static const char *ins_bytes (double b, char *out, size_t n)
+{
+  if (b >= (1024.0 * 1024.0 * 1024.0))
+    snprintf (out, n, "%.2f GiB", b / (1024.0 * 1024.0 * 1024.0));
+  else if (b >= (1024.0 * 1024.0))
+    snprintf (out, n, "%.1f MiB", b / (1024.0 * 1024.0));
+  else if (b >= 1024.0)
+    snprintf (out, n, "%.1f KiB", b / 1024.0);
+  else
+    snprintf (out, n, "%.0f B", b);
 
   return out;
 }
@@ -61,11 +97,11 @@ static const char *ins_secs (double sec, char *out, size_t n)
 }
 
 static int64_t ins_pg_total = 0;
-static int64_t ins_pg_done  = 0;
-static double ins_pg_start  = 0.0;
-static double ins_pg_last   = 0.0;
-static int ins_pg_on        = 0;
-static int ins_pg_said      = 0; /* whether a progress line was ever printed */
+static int64_t ins_pg_done = 0;
+static double ins_pg_start = 0.0;
+static double ins_pg_last = 0.0;
+static int ins_pg_on = 0;
+static int ins_pg_said = 0; /* whether a progress line was ever printed */
 
 /* Every byte the ruleset holds, so the share is of the whole and not a part. */
 static int64_t ins_bytes_of (const char *root)
@@ -73,9 +109,8 @@ static int64_t ins_bytes_of (const char *root)
   static const char *dirs[] = { "Alpha", "Capitalization", "Digits", "Other",
                                 "Keyboard", "Context", "Years", "Grammar",
                                 "Prince", "Emails", "Websites", NULL };
-  int64_t tot               = 0;
+  int64_t tot = 0;
   char path[1024];
-  struct stat sb;
 
   for (int d = 0; dirs[d] != NULL; d++)
   {
@@ -83,12 +118,16 @@ static int64_t ins_bytes_of (const char *root)
     {
       snprintf (path, sizeof (path), "%s/%s/%d.txt", root, dirs[d], n);
 
-      if (stat (path, &sb) == 0) tot += (int64_t) sb.st_size;
+      const int64_t sz = hp_file_size64 (path);
+
+      if (sz > 0) tot += sz;
     }
 
     snprintf (path, sizeof (path), "%s/%s/grammar.txt", root, dirs[d]);
 
-    if (stat (path, &sb) == 0) tot += (int64_t) sb.st_size;
+    const int64_t sz = hp_file_size64 (path);
+
+    if (sz > 0) tot += sz;
   }
 
   return tot;
@@ -96,24 +135,39 @@ static int64_t ins_bytes_of (const char *root)
 
 /* Just the two files the diff reads before it can say anything. What follows -
  * the lists, one at a time - prints a row per list and is its own progress. */
+/* The bin a probability falls in: a reader charges an entry -log2 (p), and the table has one
+ * bin per bit plus one over the top. Written twice - once for --ruleset-info and once for
+ * --ruleset-diff - the two sides of a comparison could be binned by different rules. */
+
+static int ins_cost_bin (double p)
+{
+  int bin = (int) (-log2 (p) + 0.5);
+
+  if (bin < 0) bin = 0;
+  if (bin >= INS_COSTBINS) bin = INS_COSTBINS - 1;
+
+  return bin;
+}
+
 static int64_t ins_grammar_bytes (const char *root)
 {
   char path[1024];
-  struct stat sb;
 
   snprintf (path, sizeof (path), "%s/Grammar/grammar.txt", root);
 
-  return (stat (path, &sb) == 0) ? (int64_t) sb.st_size : 0;
+  const int64_t sz = hp_file_size64 (path);
+
+  return (sz > 0) ? sz : 0;
 }
 
 static void ins_pg_begin (int64_t total)
 {
   ins_pg_total = total;
-  ins_pg_done  = 0;
+  ins_pg_done = 0;
   ins_pg_start = hp_now ();
-  ins_pg_last  = ins_pg_start;
-  ins_pg_on    = 1;
-  ins_pg_said  = 0;
+  ins_pg_last = ins_pg_start;
+  ins_pg_on = 1;
+  ins_pg_said = 0;
 }
 
 static void ins_pg_add (int64_t bytes, const char *what)
@@ -136,7 +190,7 @@ static void ins_pg_add (int64_t bytes, const char *what)
   const double frac = (ins_pg_total > 0)
                           ? ((double) ins_pg_done / (double) ins_pg_total)
                           : 0.0;
-  const double el   = now - ins_pg_start;
+  const double el = now - ins_pg_start;
 
   char eta[32] = "?";
 
@@ -248,6 +302,16 @@ static ins_list_t *list_get (const char *root, char t, int len)
     L->entries++;
     L->prob_sum += p;
 
+    /* Costs nothing this pass has not already paid: the probability is parsed
+     * above and the length measured with it. */
+    if (p > 0.0)
+    {
+      const int bin = ins_cost_bin (p);
+
+      ins_cost_n[bin]++;
+      ins_cost_b[bin] += (double) vlen;
+    }
+
     if ((p > L->top_p) && (vlen < (int) sizeof (L->top)))
     {
       L->top_p = p;
@@ -315,8 +379,8 @@ static void keep_add (const char *text, double p, int len, int usable)
 
   snprintf (keep[at].text, sizeof (keep[at].text), "%s", text);
 
-  keep[at].p      = p;
-  keep[at].len    = len;
+  keep[at].p = p;
+  keep[at].len = len;
   keep[at].usable = usable;
 }
 
@@ -394,7 +458,7 @@ int hp_inspect (const char *root)
 
   if (f == NULL)
   {
-    fprintf (stderr, "hpcfg: cannot read \"%s\"\n", path);
+    fprintf (stderr, "hpcfg: cannot read \"%s\": %s\n", path, strerror (errno));
     return 1;
   }
 
@@ -406,7 +470,7 @@ int hp_inspect (const char *root)
   memset (bylen, 0, sizeof (bylen));
 
   char worst[PCFG_MAXLINE] = "";
-  double worst_mass        = 0.0;
+  double worst_mass = 0.0;
 
   char line[PCFG_MAXLINE];
 
@@ -433,7 +497,7 @@ int hp_inspect (const char *root)
       continue;
     }
 
-    int bad  = 0;
+    int bad = 0;
     int glen = 0; /* characters this structure generates */
 
     for (const char *c = line; *c != 0;)
@@ -442,7 +506,9 @@ int hp_inspect (const char *root)
 
       int len = 0;
 
-      while ((*c >= '0') && (*c <= '9')) len = (len * 10) + (*c++ - '0');
+      /* Stops at the ceiling rather than running: the digits come from the ruleset, and a
+       * long enough run overflows the accumulator before list_get () gets to bound it. */
+      while ((*c >= '0') && (*c <= '9') && (len <= INS_MAXLIST)) len = (len * 10) + (*c++ - '0');
 
       if ((len <= 0) || (dir_of (t) == NULL))
       {
@@ -571,7 +637,7 @@ int hp_inspect (const char *root)
     printf ("  Top %d coverage: %.3f%%\n", top_n, cum * 100.0);
 
     double lmass = 0.0;
-    double peak  = 0.0;
+    double peak = 0.0;
 
     for (int i = 0; i < 64; i++)
     {
@@ -623,8 +689,8 @@ int hp_inspect (const char *root)
           if (lists[t][l].used <= best) continue;
 
           best = lists[t][l].used;
-          bt   = t;
-          bl   = l;
+          bt = t;
+          bl = l;
         }
       }
 
@@ -634,8 +700,12 @@ int hp_inspect (const char *root)
 
       snprintf (name, sizeof (name), "%s/%d", dir_of ((char) bt), is_flat ((char) bt) ? 1 : bl);
 
-      printf ("  %3d | %-18s %-9.9s | %10s | %9.3f%% |%9.3f%%\n", shown + 1, name,
-              lists[bt][bl].top, hp_group (lists[bt][bl].entries, ent, sizeof (ent)),
+      char cell[160];
+
+      hp_fit (cell, sizeof (cell), lists[bt][bl].top, 9);
+
+      printf ("  %3d | %-18s %s | %10s | %9.3f%% |%9.3f%%\n", shown + 1, name,
+              cell, hp_group (lists[bt][bl].entries, ent, sizeof (ent)),
               lists[bt][bl].used * 100.0, lists[bt][bl].top_p * 100.0);
 
       lists[bt][bl].used = 0.0; /* shown, take the next */
@@ -659,6 +729,64 @@ int hp_inspect (const char *root)
       }
 
       printf ("\n");
+    }
+
+    /* Where the terminals sit on cost, which is what decides how much of them a
+     * reader keeps. A reader charges an entry -log2 (p) and keeps what lands at or
+     * under the ceiling it was given, so the running total is the answer to "how
+     * much is this ruleset at that ceiling" without loading it to find out. Bytes
+     * rather than entries, because a buffer is sized in bytes and the two do not
+     * track each other: the cheap entries of a long list are the heavy ones. */
+    {
+      const long *cost_n = ins_cost_n;
+      const double *cost_b = ins_cost_b;
+
+      double total_b = 0.0;
+      long total_n = 0;
+
+      for (int c = 0; c < INS_COSTBINS; c++)
+      {
+        total_n += cost_n[c];
+        total_b += cost_b[c];
+      }
+
+      if (total_n > 0)
+      {
+        double peak = 0.0;
+
+        for (int c = 0; c < INS_COSTBINS; c++)
+          if (cost_b[c] > peak) peak = cost_b[c];
+
+        printf ("\n--- TERMINAL COST DISTRIBUTION ---\n\n");
+        printf (" Cost |##############################|    Entries |      Bytes | Cumulative\n");
+        printf ("  ----+------------------------------+------------+------------+----------\n");
+
+        double run_b = 0.0;
+
+        char n1[64], n2[64], n3[64];
+
+        for (int c = 0; c < INS_COSTBINS; c++)
+        {
+          run_b += cost_b[c];
+
+          if (cost_n[c] == 0) continue;
+
+          char bar[256];
+
+          hp_bar_block (bar, sizeof (bar), (cost_b[c] / peak) * 100.0, 30);
+
+          printf ("  %3d %s %10s | %10s |%10s%s\n", c, bar,
+                  hp_group (cost_n[c], n1, sizeof (n1)),
+                  ins_bytes (cost_b[c], n2, sizeof (n2)),
+                  ins_bytes (run_b, n3, sizeof (n3)),
+                  (cost_b[c] >= peak) ? "  <- Peak" : "");
+        }
+
+        printf ("  ----+------------------------------+------------+------------+----------\n");
+        printf ("  %s of terminal values over %s entries\n",
+                ins_bytes (total_b, n1, sizeof (n1)),
+                hp_group (total_n, n2, sizeof (n2)));
+      }
     }
 
     /* One per structure: the likeliest terminal in every slot. The true order
@@ -693,7 +821,9 @@ int hp_inspect (const char *root)
 
         int len = 0;
 
-        while ((*c >= '0') && (*c <= '9')) len = (len * 10) + (*c++ - '0');
+        /* Stops at the ceiling rather than running: the digits come from the ruleset, and a
+         * long enough run overflows the accumulator before list_get () gets to bound it. */
+        while ((*c >= '0') && (*c <= '9') && (len <= INS_MAXLIST)) len = (len * 10) + (*c++ - '0');
 
         const ins_list_t *L = list_get (root, t, len);
 
@@ -768,8 +898,14 @@ int hp_inspect (const char *root)
       printf ("  ----+------------------------------+------------+------------+----------\n");
 
       for (int i = 0; i < gshow; i++)
-        printf ("  %3d | %-28.28s | %9.4f%% | %10.10s |%10d\n", i + 1, gl[i].g, gl[i].p * 100.0,
-                gl[i].from, (int) strlen (gl[i].g));
+      {
+        char cell[160];
+
+        hp_fit (cell, sizeof (cell), gl[i].g, 28);
+
+        printf ("  %3d | %s | %9.4f%% | %10.10s |%10d\n", i + 1, cell, gl[i].p * 100.0,
+                gl[i].from, utf8_cplen (gl[i].g, (int) strlen (gl[i].g)));
+      }
 
       printf ("  ----+------------------------------+------------+------------+----------\n");
     }
@@ -1073,6 +1209,51 @@ int hp_inspect (const char *root)
   if (shown_bad != 0)
     printf ("  ----+------------------------------+------------+------------+----------\n");
 
+  /* A ruleset is the files a reader opens, and the report used to look only at the lists the
+   * grammar names: a directory without config.ini, without totals.txt, or without the escape
+   * files hashcat loads came back as "No anomalies" while nothing could use it. The escape is
+   * asked for only when Omen/ is there, since a coverage of 1 writes no escape at all. */
+  static const char *must[] = { "config.ini", "totals.txt", NULL };
+  static const char *omen_must[] = { "Omen/config.txt", "Omen/IP.level", "Omen/CP.level",
+                                     "Omen/LN.level", "Omen/pcfg_omen_prob.txt", NULL };
+
+  int64_t missing = 0;
+
+  char miss_first[256] = "";
+
+  {
+    char mp[1024];
+
+    snprintf (mp, sizeof (mp), "%s/Omen", root);
+
+    const bool has_omen = (hp_file_size64 (mp) >= 0);
+
+    for (int pass = 0; pass < 2; pass++)
+    {
+      const char **want = (pass == 0) ? must : omen_must;
+
+      if ((pass == 1) && (has_omen == false)) break;
+
+      for (int i = 0; want[i] != NULL; i++)
+      {
+        snprintf (mp, sizeof (mp), "%s/%s", root, want[i]);
+
+        FILE *probe = fopen (mp, "rb");
+
+        if (probe != NULL)
+        {
+          fclose (probe);
+
+          continue;
+        }
+
+        missing++;
+
+        if (miss_first[0] == 0) snprintf (miss_first, sizeof (miss_first), "%s", want[i]);
+      }
+    }
+  }
+
   printf ("\n--- CHECKS ---\n\n");
   printf ("  %-60s | %9s\n", "Check", "Count");
   printf ("  -------------------------------------------------------------+----------\n");
@@ -1082,6 +1263,9 @@ int hp_inspect (const char *root)
     printf ("  %-60s | %.3f%% of the mass, heaviest %s\n", "", mass_unusable * 100.0, worst);
 
   printf ("  %-60s | %9ld\n", "Lists named but empty or absent", empty_used);
+  printf ("  %-60s | %9ld\n", "Files a reader opens that are not there", (long) missing);
+
+  if (missing > 0) printf ("  %-60s | first %s\n", "", miss_first);
   printf ("  %-60s | %9ld\n", "Entries of the wrong length", tot_badlen);
   printf ("  %-60s | %9ld\n", "Entries the format cannot carry", tot_badbyte);
   printf ("  %-60s | %9ld\n", "Lists whose shares are not shares", notprob);
@@ -1096,7 +1280,7 @@ int hp_inspect (const char *root)
 
   printf ("  -------------------------------------------------------------+----------\n");
 
-  const int ok = ((unusable == 0) && (empty_used == 0) && (tot_badlen == 0) && (tot_badbyte == 0) && (notprob == 0) && (grammar_off == 0)) ? 1 : 0;
+  const int ok = ((unusable == 0) && (empty_used == 0) && (tot_badlen == 0) && (tot_badbyte == 0) && (notprob == 0) && (grammar_off == 0) && (missing == 0)) ? 1 : 0;
 
   printf ("  %s\n\n", (ok != 0) ? "No anomalies" : "Anomalies above");
 
@@ -1122,14 +1306,32 @@ static int ins_ent_cmp (const void *a, const void *b)
   return strcmp (((const ins_ent_t *) a)->val, ((const ins_ent_t *) b)->val);
 }
 
+/* The same shape the inspector reports for one ruleset, taken off a file the diff
+ * has already loaded: what it costs a reader to keep an entry, and how many bytes
+ * of value ride at that cost. Nothing is read twice for it. */
+static void ins_file_costs (const ins_file_t *f, long *n, double *bytes)
+{
+  for (long i = 0; i < f->n; i++)
+  {
+    const double pr = f->v[i].p;
+
+    if (!(pr > 0.0)) continue; /* NaN and inf too: strtod parses both */
+
+    const int bin = ins_cost_bin (pr);
+
+    n[bin]++;
+    bytes[bin] += (double) strlen (f->v[i].val);
+  }
+}
+
 static void ins_file_free (ins_file_t *f)
 {
   free (f->v);
   free (f->arena);
 
-  f->v     = NULL;
+  f->v = NULL;
   f->arena = NULL;
-  f->n     = 0;
+  f->n = 0;
 }
 
 /* A value/probability file, sorted so two of them can be walked together. */
@@ -1173,7 +1375,7 @@ static int ins_file_load (const char *path, ins_file_t *f)
 
     *tab = 0;
 
-    const double p    = strtod (tab + 1, NULL);
+    const double p = strtod (tab + 1, NULL);
     const size_t vlen = strlen (line);
 
     if (p <= 0.0) continue;
@@ -1192,7 +1394,7 @@ static int ins_file_load (const char *path, ins_file_t *f)
       for (long i = 0; i < f->n; i++) f->v[i].val = na + (f->v[i].val - f->arena);
 
       f->arena = na;
-      f->cap   = want;
+      f->cap = want;
     }
 
     if (f->n == cap)
@@ -1209,7 +1411,7 @@ static int ins_file_load (const char *path, ins_file_t *f)
     memcpy (f->arena + f->used, line, vlen + 1);
 
     f->v[f->n].val = f->arena + f->used;
-    f->v[f->n].p   = p;
+    f->v[f->n].p = p;
 
     f->used += vlen + 1;
     f->n++;
@@ -1305,7 +1507,7 @@ static void ins_moves (const ins_file_t *a, const ins_file_t *b, int top, const 
 
       if (c == 0)
       {
-        v  = a->v[i].val;
+        v = a->v[i].val;
         pa = a->v[i].p;
         pb = b->v[j].p;
         i++;
@@ -1313,26 +1515,26 @@ static void ins_moves (const ins_file_t *a, const ins_file_t *b, int top, const 
       }
       else if (c < 0)
       {
-        v  = a->v[i].val;
+        v = a->v[i].val;
         pa = a->v[i].p;
         i++;
       }
       else
       {
-        v  = b->v[j].val;
+        v = b->v[j].val;
         pb = b->v[j].p;
         j++;
       }
     }
     else if (i < a->n)
     {
-      v  = a->v[i].val;
+      v = a->v[i].val;
       pa = a->v[i].p;
       i++;
     }
     else
     {
-      v  = b->v[j].val;
+      v = b->v[j].val;
       pb = b->v[j].p;
       j++;
     }
@@ -1355,10 +1557,10 @@ static void ins_moves (const ins_file_t *a, const ins_file_t *b, int top, const 
       at = worst;
     }
 
-    best[at].v  = v;
+    best[at].v = v;
     best[at].pa = pa;
     best[at].pb = pb;
-    best[at].d  = d;
+    best[at].d = d;
   }
 
   if (n == 0) return;
@@ -1377,8 +1579,14 @@ static void ins_moves (const ins_file_t *a, const ins_file_t *b, int top, const 
   printf ("  ----+------------------------------+------------+------------+----------\n");
 
   for (int x = 0; x < n; x++)
-    printf ("  %3d | %-28.28s | %9.3f%% | %9.3f%% |%+10.3f\n", x + 1, best[x].v,
+  {
+    char cell[160];
+
+    hp_fit (cell, sizeof (cell), best[x].v, 28);
+
+    printf ("  %3d | %s | %9.3f%% | %9.3f%% |%+10.3f\n", x + 1, cell,
             best[x].pa * 100.0, best[x].pb * 100.0, (best[x].pb - best[x].pa) * 100.0);
+  }
 
   printf ("  ----+------------------------------+------------+------------+----------\n");
 }
@@ -1446,6 +1654,14 @@ int hp_diff (const char *a, const char *b)
 
   static const char types[] = "ACDOKXY";
 
+  long cost_na[INS_COSTBINS], cost_nb[INS_COSTBINS];
+  double cost_ba[INS_COSTBINS], cost_bb[INS_COSTBINS];
+
+  memset (cost_na, 0, sizeof (cost_na));
+  memset (cost_nb, 0, sizeof (cost_nb));
+  memset (cost_ba, 0, sizeof (cost_ba));
+  memset (cost_bb, 0, sizeof (cost_bb));
+
   double worst_shared = 1.0;
 
   int rank = 0;
@@ -1475,6 +1691,9 @@ int hp_diff (const char *a, const char *b)
 
       if ((la.n > 0) || (lb.n > 0))
       {
+        ins_file_costs (&la, cost_na, cost_ba);
+        ins_file_costs (&lb, cost_nb, cost_bb);
+
         const double sh = ins_shared (&la, &lb, NULL, NULL, NULL, NULL);
 
         char name[32], ca[32], cb[32];
@@ -1487,8 +1706,8 @@ int hp_diff (const char *a, const char *b)
         if (sh < worst_shared)
         {
           worst_shared = sh;
-          worst_a      = la.n;
-          worst_b      = lb.n;
+          worst_a = la.n;
+          worst_b = lb.n;
 
           snprintf (worst_name, sizeof (worst_name), "%s", name);
         }
@@ -1513,8 +1732,61 @@ int hp_diff (const char *a, const char *b)
             (worst_a == 1) ? "entry" : "entries", hp_group (worst_b, cb, sizeof (cb)));
   }
 
+  /* Where the two sit on cost, which says what kind of difference this is: one
+   * trained on more data carries the same shape further out, one cut at a lower
+   * ceiling stops early. The entry counts above cannot tell those apart. */
   {
-    ins_file_t ka, kb;
+    double ta = 0.0, tb = 0.0, peak = 0.0;
+
+    for (int c = 0; c < INS_COSTBINS; c++)
+    {
+      ta += cost_ba[c];
+      tb += cost_bb[c];
+
+      if (cost_ba[c] > peak) peak = cost_ba[c];
+      if (cost_bb[c] > peak) peak = cost_bb[c];
+    }
+
+    if ((ta > 0.0) || (tb > 0.0))
+    {
+      printf ("\n--- TERMINAL COST DISTRIBUTION ---\n\n");
+      printf (" Cost |##############################|          A |          B |    B - A\n");
+      printf ("  ----+------------------------------+------------+------------+----------\n");
+
+      for (int c = 0; c < INS_COSTBINS; c++)
+      {
+        if ((cost_na[c] == 0) && (cost_nb[c] == 0)) continue;
+
+        char bar[256], n1[64], n2[64], n3[64];
+
+        hp_bar_block (bar, sizeof (bar), (((cost_ba[c] > cost_bb[c]) ? cost_ba[c] : cost_bb[c]) / peak) * 100.0, 30);
+
+        /* The gap, signed, because a diff is read for where the two part company
+         * and a running total of one side alone does not say that. */
+        const double d = cost_bb[c] - cost_ba[c];
+
+        snprintf (n3, sizeof (n3), "%s%s", (d < 0.0) ? "-" : "+",
+                  ins_bytes ((d < 0.0) ? -d : d, n1, sizeof (n1)));
+
+        printf ("  %3d %s %10s | %10s |%10s\n", c, bar,
+                ins_bytes (cost_ba[c], n1, sizeof (n1)),
+                ins_bytes (cost_bb[c], n2, sizeof (n2)), n3);
+      }
+
+      char n1[64], n2[64];
+
+      printf ("  ----+------------------------------+------------+------------+----------\n");
+      printf ("  A carries %s of terminal values, B %s\n",
+              ins_bytes (ta, n1, sizeof (n1)), ins_bytes (tb, n2, sizeof (n2)));
+    }
+  }
+
+  {
+    /* Zeroed, because the && below short circuits: with A's file missing, ins_file_load is
+     * never called on kb, and the ins_file_free at the end of the block runs regardless and
+     * hands free () whatever the stack slot held. */
+
+    ins_file_t ka = { 0 }, kb = { 0 };
 
     snprintf (pa, sizeof (pa), "%s/Omen/pcfg_omen_prob.txt", a);
     snprintf (pb, sizeof (pb), "%s/Omen/pcfg_omen_prob.txt", b);

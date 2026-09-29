@@ -17,27 +17,101 @@ name: Build
 ## Tags are not a trigger. A tag names a commit that was pushed to a branch first and built then, so
 ## pushing one would run the whole matrix a second time over the same tree.
 ##
+## tools/ is in the filter as a whole although the build reads none of it. Every file there is
+## either a generator whose output is committed under src/, so editing one without regenerating
+## leaves the two disagreeing, or a check the "tables" job runs. Naming them one by one is how
+## tools/check_tld_table.py came to be run by a workflow that its own edits could not start, so
+## the directory is named instead and the next one added is covered by construction.
+##
+
+## This workflow is called by format.yml rather than triggered on its own, so that a tree that
+## is not formatted does not spend nine build jobs proving it compiles. The triggers and the
+## path filters live there, in one place. workflow_dispatch stays, so the build can still be
+## started by hand without the gate.
 
 on:
-  push:
-    branches:
-      - '**'
-    paths:
-      - 'include/**.h'
-      - 'src/**.c'
-      - 'tests/**'
-      - 'Makefile'
-      - '.github/workflows/build.yml'
-  pull_request:
-    paths:
-      - 'include/**.h'
-      - 'src/**.c'
-      - 'tests/**'
-      - 'Makefile'
-      - '.github/workflows/build.yml'
+  workflow_call:
   workflow_dispatch:
 
 jobs:
+
+  ##
+  ## The Unicode tables are generated and committed, so the build needs no Go. That only holds while
+  ## the two agree: regenerating against a newer toolchain reclassifies codepoints and changes what
+  ## the trainer counts, which is a decision and not a refresh. This job makes the disagreement loud.
+  ##
+  tables:
+    name: generated tables match their generator
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.1'
+      - name: regenerate and compare the unicode tables
+        run: |
+          cd tools && go run gen_unicode_tables.go > ../src/pcfg_unicode_tables.regen.c
+          cd ..
+          if ! diff -u src/pcfg_unicode_tables.c src/pcfg_unicode_tables.regen.c; then
+            echo "::error::src/pcfg_unicode_tables.c is not what tools/gen_unicode_tables.go produces"
+            echo "Regenerate it, or pin the Go version this workflow uses."
+            exit 1
+          fi
+
+      ##
+      ## The keyboard table is generated from xkeyboard-config, and unlike the Go version above
+      ## this package is NOT pinned: the version in the runner image is what gets installed, and
+      ## it is recorded here rather than claimed, because pinning to a version that later leaves
+      ## the archive fails every build for a different reason. So "regenerate and diff" is a
+      ## statement about the generator AND about the database the runner carries, and the day
+      ## GitHub bumps the image the step fails on a commit that changed nothing. The failure
+      ## message says what to do about it; the version actually used is printed first, so the
+      ## log records what the table was compared against.
+      ##
+
+      - name: install the layout database
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xkb-data x11proto-dev
+          dpkg-query -W -f='xkb-data ${Version}\n' xkb-data
+
+      - name: regenerate and compare the keyboard tables
+        run: |
+          python3 tools/gen_keyboards.py /usr/share/X11/xkb/symbols /usr/include/X11/keysymdef.h \
+            > src/pcfg_keyboard_tables.regen.c
+          if ! diff -u src/pcfg_keyboard_tables.c src/pcfg_keyboard_tables.regen.c; then
+            echo "::error::src/pcfg_keyboard_tables.c is not what tools/gen_keyboards.py produces"
+            echo "Regenerate it, or pin the xkb-data version this workflow installs."
+            exit 1
+          fi
+
+      ##
+      ## The top level domains are not pinnable: IANA delegates and retires them, so a
+      ## regenerate-and-diff against the live list would fail on their schedule rather than on
+      ## a change to this repository. What is checked instead is that the committed table is
+      ## the shape the lookup needs - sorted, unique and counted by its own constants - because
+      ## a table out of order is a table whose binary search silently misses entries.
+      ##
+
+      - name: check the TLD table is what the lookup expects
+        run: python3 tools/check_tld_table.py src/pcfg_tld_table.c
+
+      ##
+      ## Not a gate: it says when IANA has moved, so the table is refreshed on purpose rather
+      ## than noticed by a user whose .quest address went unrecognised.
+      ##
+
+      - name: report whether IANA has moved
+        continue-on-error: true
+        run: |
+          curl -sS -o /tmp/tlds.txt https://data.iana.org/TLD/tlds-alpha-by-domain.txt
+          python3 tools/gen_tlds.py /tmp/tlds.txt > /tmp/tld_table.c
+          if ! diff -q src/pcfg_tld_table.c /tmp/tld_table.c > /dev/null; then
+            echo "::warning::IANA's list has changed since src/pcfg_tld_table.c was generated"
+            grep -m1 '^ \* Version' src/pcfg_tld_table.c
+            grep -m1 '^ \* Version' /tmp/tld_table.c
+          fi
+
   build:
     strategy:
       fail-fast: false
@@ -75,7 +149,7 @@ jobs:
     runs-on: ${{ (matrix.os == 'freebsd' || matrix.os == 'openbsd' || matrix.os == 'netbsd' || matrix.os == 'dragonflybsd') && 'ubuntu-latest' || matrix.os }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       ##
       ## Linux and macOS: the system compiler, the way anyone building from a clone gets it.
@@ -177,7 +251,7 @@ jobs:
             python3 tests/hpcfg_test.py
 
       - name: Upload the binary
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: hpcfg-${{ matrix.os_name_lowercase }}
           path: |
@@ -195,7 +269,7 @@ jobs:
     name: Windows (cross built from Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install mingw-w64
         run: |
@@ -210,7 +284,7 @@ jobs:
           file hpcfg.exe | grep -q "PE32+" || { echo "not a Windows binary"; exit 1; }
 
       - name: Upload the binary
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: hpcfg-windows-cross
           path: hpcfg.exe

@@ -36,12 +36,27 @@ typedef struct
   int state; /* 0 nobody yet, 1 one thread is in fn, 2 fn has returned */
 } hp_once_t;
 
+/* clang-format 18 breaks a braced initializer inside a macro over four backslashed lines,
+ * where 19 and later leave it alone. It is a one field struct, so the guard is cheaper than
+ * the shape it would otherwise be given. */
+/* clang-format off */
 #define HP_ONCE_INIT { 0 }
+/* clang-format on */
 
 void hp_once (hp_once_t *o, void (*fn) (void));
 
 int hp_fseek64 (FILE *f, int64_t off, int whence);
 int64_t hp_ftell64 (FILE *f);
+
+/* How many bytes a file holds, or -1 when it cannot be read. Windows leaves `off_t` and the
+ * `st_size` of `struct stat` at 32 bits whatever the target is, so a file past 2 GiB is read
+ * there as a negative size instead of failing. */
+int64_t hp_file_size64 (const char *path);
+
+/* One entry's probability, "\t%.17g\n", written the same way on every platform. It is here and not
+ * where it is used because the two systems reach it through different runtimes: see the comment on
+ * the implementation. Returns what was written, never negative. */
+int hp_fmt_prob (char *out, size_t outsz, double v);
 
 int hp_pid (void);
 void hp_mem_release (void);

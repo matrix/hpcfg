@@ -81,12 +81,17 @@ static inline void hp_total_add (hp_store_t *st, uint8_t type, uint8_t len, int6
 {
   if (st->locked == true)
   {
-    __atomic_fetch_add (&st->total[type][len], n, __ATOMIC_RELAXED);
+    /* The test and the add are one operation. Adding first and pinning afterwards committed
+     * the wrap before it had anything to clamp, and the store that pinned it could be undone
+     * by an add that arrived in between - which then wrapped INT64_MAX itself and left a
+     * reader looking at a negative total until the next add pinned it again. */
+
+    hp_sat_add_atomic (&st->total[type][len], n);
 
     return;
   }
 
-  st->total[type][len] += n;
+  st->total[type][len] = hp_sat_add (st->total[type][len], n);
 }
 
 /* FNV-1a over the value, then the type and length folded in: the value is what
@@ -132,7 +137,7 @@ static void *hp_arena_alloc (hp_shard_t *sh, size_t size)
     a->size = block;
 
     sh->arena = a;
-    sh->bytes += sizeof (hp_arena_t) + block;
+    __atomic_fetch_add (&sh->bytes, sizeof (hp_arena_t) + block, __ATOMIC_RELAXED);
   }
 
   void *p = sh->arena->base + sh->arena->used;
@@ -163,23 +168,30 @@ static bool hp_shard_grow (hp_shard_t *sh)
       const size_t b = (size_t) (n->hash & (nb - 1));
 
       n->next = nbk[b];
-      nbk[b]  = n;
-      n       = next;
+      nbk[b] = n;
+      n = next;
     }
   }
 
   free (sh->buckets);
 
-  sh->bytes -= sh->nbucket * sizeof (hp_node_t *);
-  sh->bytes += nb * sizeof (hp_node_t *);
+  __atomic_fetch_sub (&sh->bytes, sh->nbucket * sizeof (hp_node_t *), __ATOMIC_RELAXED);
+  __atomic_fetch_add (&sh->bytes, nb * sizeof (hp_node_t *), __ATOMIC_RELAXED);
   sh->buckets = nbk;
   sh->nbucket = nb;
 
   return true;
 }
 
-/* Has this key been seen `admit` times? Counts it either way. */
-static inline uint8_t cbf_bump (uint8_t *cell, int shift)
+/* Has this key been seen `admit` times? Counts it either way.
+ *
+ * By `n`, not by one. A line of a weighted list is not one occurrence, it is `n` of them,
+ * and counting it once is what dropped a terminal that had cleared the threshold: two lines
+ * of weight two are four occurrences, and against --admission-min=3 they were two. The
+ * terminal seen four times was thrown away and the one seen three times kept. The cell is a
+ * nibble, so it stops at 15. The threshold stops at 15 too, so nothing is lost by it. */
+
+static inline uint8_t cbf_bump (uint8_t *cell, int shift, int64_t n)
 {
   uint8_t old = __atomic_load_n (cell, __ATOMIC_RELAXED);
 
@@ -189,15 +201,28 @@ static inline uint8_t cbf_bump (uint8_t *cell, int shift)
 
     if (v == 15) return v; /* saturated, and nothing to write */
 
-    const uint8_t up = (uint8_t) ((old & ~(0x0f << shift)) | ((v + 1) << shift));
+    const int64_t sum = (int64_t) v + ((n > 15) ? 15 : n);
+    const uint8_t nv = (sum >= 15) ? 15 : (uint8_t) sum;
+
+    const uint8_t up = (uint8_t) ((old & ~(0x0f << shift)) | (nv << shift));
 
     if (__atomic_compare_exchange_n (cell, &old, up, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) == true)
-      return (uint8_t) (v + 1);
+      return nv;
   }
 }
 
-static bool cbf_seen_enough (hp_store_t *st, uint64_t h)
+/* `seen` comes back with what the filter now holds for this key, so the caller can put the
+ * held back occurrences into the entry instead of guessing the threshold. */
+
+static bool cbf_seen_enough (hp_store_t *st, uint64_t h, int64_t n, uint8_t *seen)
 {
+  if (seen != NULL) *seen = 0;
+
+  /* No filter was allocated, so nothing was ever held back and there is nothing to put
+   * back: leaving `seen` unwritten made the caller read a stale zero as "the filter said
+   * nothing", which it then replaced with the threshold - every first-seen terminal came
+   * out with occurrences it never had, on a run where --admission-min filtered nothing. */
+
   if (st->cbf == NULL) return true;
 
   const uint64_t h2 = (h << 33) | (h >> 31); /* a second, independent-enough hash */
@@ -207,13 +232,15 @@ static bool cbf_seen_enough (hp_store_t *st, uint64_t h)
   for (int i = 0; i < 3; i++)
   {
     const uint64_t pos = (h + ((uint64_t) i * h2)) & st->cbf_mask;
-    const size_t idx   = (size_t) (pos >> 1);
-    const int shift    = (int) ((pos & 1) << 2);
+    const size_t idx = (size_t) (pos >> 1);
+    const int shift = (int) ((pos & 1) << 2);
 
-    const uint8_t v = cbf_bump (&st->cbf[idx], shift);
+    const uint8_t v = cbf_bump (&st->cbf[idx], shift, n);
 
     if (v < lowest) lowest = v;
   }
+
+  if (seen != NULL) *seen = lowest;
 
   return (lowest >= (uint8_t) st->admit);
 }
@@ -250,7 +277,7 @@ void hp_store_threaded (hp_store_t *st, bool on)
 void hp_store_limit (hp_store_t *st, size_t budget, int admit, size_t filter_bytes)
 {
   st->budget = budget;
-  st->admit  = (admit > 15) ? 15 : admit;
+  st->admit = (admit > HP_ADMIT_MAX) ? HP_ADMIT_MAX : admit;
 
   if ((admit > 1) && (filter_bytes > 0))
   {
@@ -281,7 +308,7 @@ hp_store_t *hp_store_new (int nshard, size_t arena_block)
 
   if (st == NULL) return NULL;
 
-  st->shard  = (hp_shard_t *) calloc ((size_t) n, sizeof (hp_shard_t));
+  st->shard = (hp_shard_t *) calloc ((size_t) n, sizeof (hp_shard_t));
   st->nshard = n;
 
   if (st->shard == NULL)
@@ -327,6 +354,10 @@ void hp_store_free (hp_store_t *st)
     hp_mutex_destroy (st->shard[i].mux);
   }
 
+  /* One per store rather than per shard, made only when the store went threaded,
+   * and destroyed here because nothing else knows it exists. */
+  hp_mutex_destroy (st->total_mux);
+
   free (st->cbf);
   free (st->shard);
   free (st);
@@ -337,7 +368,7 @@ void hp_store_add (hp_store_t *st, uint8_t type, uint8_t len, const char *val, i
   if ((st == NULL) || (vlen < 0) || (vlen > 0xffff)) return;
 
   const uint64_t h = hp_hash (type, len, val, vlen);
-  hp_shard_t *sh   = &st->shard[(size_t) (h >> 40) & (size_t) (st->nshard - 1)];
+  hp_shard_t *sh = &st->shard[(size_t) (h >> 40) & (size_t) (st->nshard - 1)];
 
   if (st->locked == true) hp_mutex_lock (sh->mux);
 
@@ -359,7 +390,7 @@ void hp_store_add (hp_store_t *st, uint8_t type, uint8_t len, const char *val, i
     if (e->vlen != (uint16_t) vlen) continue;
     if (memcmp (e->val, val, (size_t) vlen) != 0) continue;
 
-    e->cnt += n;
+    e->cnt = hp_sat_add (e->cnt, n);
 
     hp_total_add (st, type, len, n);
 
@@ -372,7 +403,16 @@ void hp_store_add (hp_store_t *st, uint8_t type, uint8_t len, const char *val, i
    * budget's to decide. A line's own weight is occurrences already counted, so
    * one line carrying enough earns the slot outright: asking the filter first
    * would count that line once and throw away what a weighted list puts first. */
-  if ((n < (int64_t) st->admit) && (cbf_seen_enough (st, h) == false))
+  uint8_t seen = 0;
+
+  /* The filter is asked on every line, not only on the ones below the threshold. It is what
+   * counts the occurrences a key has had, and a line whose own weight clears the threshold
+   * carries occurrences too: asking only the light lines meant a heavy one took the slot
+   * with its own weight and threw away everything the filter had held back before it. */
+
+  const bool enough = cbf_seen_enough (st, h, n, &seen);
+
+  if ((n < (int64_t) st->admit) && (enough == false))
   {
     hp_unlock (st, sh);
     return;
@@ -415,20 +455,30 @@ void hp_store_add (hp_store_t *st, uint8_t type, uint8_t len, const char *val, i
 
   memcpy (e->val, val, (size_t) vlen);
 
-  /* A key the filter held back arrives having already occurred `admit` times, and
-   * nothing counted those. Starting at the threshold puts them back. */
+  /* A key the filter held back arrives having already occurred as many times as the filter
+   * counted, and nothing else counted those. Starting there puts them back. The threshold
+   * was the old stand-in for that number and it is wrong on a weighted list, where the held
+   * back lines carry more than one occurrence each. `seen` is a floor, never a ceiling: a
+   * collision in the filter can only raise a cell, and the lowest of the three is taken. */
   e->hash = h;
   e->vlen = (uint16_t) vlen;
   e->type = type;
-  e->len  = len;
-  e->cnt  = (st->admit > 1 && n <= (int64_t) st->admit) ? (int64_t) st->admit : n;
+  e->len = len;
+  e->cnt = n;
+
+  /* What the filter counted is what this key has occurred, held back lines included, and it
+   * is a floor rather than the number: the cells are nibbles, so anything past fifteen is
+   * pinned there. Under-counting at the ceiling is the safe direction - the alternative was
+   * the threshold, which is the right answer only when every line is one occurrence. */
+
+  if ((seen > 0) && ((int64_t) seen > n)) e->cnt = (int64_t) seen;
 
   /* The grow above may have moved every bucket, so the index is taken again. */
   const size_t nb = (size_t) (h & (sh->nbucket - 1));
 
-  e->next         = sh->buckets[nb];
+  e->next = sh->buckets[nb];
   sh->buckets[nb] = e;
-  sh->count++;
+  __atomic_fetch_add (&sh->count, (size_t) 1, __ATOMIC_RELAXED);
 
   hp_total_add (st, type, len, e->cnt);
 
@@ -439,7 +489,7 @@ int64_t hp_store_get (const hp_store_t *st, uint8_t type, uint8_t len, const cha
 {
   if (vlen < 0 || vlen > 0xffff) return 0;
 
-  const uint64_t h     = hp_hash (type, len, val, vlen);
+  const uint64_t h = hp_hash (type, len, val, vlen);
   const hp_shard_t *sh = &st->shard[(size_t) (h >> 40) & (size_t) (st->nshard - 1)];
 
   if (sh->nbucket == 0) return 0;
@@ -461,7 +511,8 @@ int64_t hp_store_count (const hp_store_t *st)
 {
   int64_t c = 0;
 
-  for (int i = 0; i < st->nshard; i++) c += (int64_t) st->shard[i].count;
+  for (int i = 0; i < st->nshard; i++)
+    c += (int64_t) __atomic_load_n (&st->shard[i].count, __ATOMIC_RELAXED);
 
   return c;
 }
@@ -470,7 +521,7 @@ size_t hp_store_bytes (const hp_store_t *st)
 {
   size_t b = 0;
 
-  for (int i = 0; i < st->nshard; i++) b += st->shard[i].bytes;
+  for (int i = 0; i < st->nshard; i++) b += __atomic_load_n (&st->shard[i].bytes, __ATOMIC_RELAXED);
 
   return b;
 }
@@ -479,7 +530,8 @@ int64_t hp_store_entries (const hp_store_t *st)
 {
   int64_t c = 0;
 
-  for (int i = 0; i < st->nshard; i++) c += (int64_t) st->shard[i].count;
+  for (int i = 0; i < st->nshard; i++)
+    c += (int64_t) __atomic_load_n (&st->shard[i].count, __ATOMIC_RELAXED);
 
   return c;
 }

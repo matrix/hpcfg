@@ -21,7 +21,7 @@ typedef struct
 /* Where one (type, length) list goes, or the name the reader insists on. */
 void hp_dir_path (char *out, size_t n, const char *outdir, const hp_dir_t *d, int len);
 
-/* Which encoding names the values written; only meaningful after the writing. */
+/* Which encoding names the values written, and only meaningful after the writing. */
 const char *hp_encoding_name (void);
 
 /* The denominator of every list written, so a merge never has to work one out.
@@ -43,6 +43,7 @@ typedef struct
   bool keep_junk;
   int64_t mincount;
   bool compat; /* write what only pcfg_cracker and pcfg-go read */
+  bool cpcfg;  /* write the two OMEN files in the shape Cpcfg reads */
 } hp_merge_src_t;
 
 /* Two or more finished rulesets into one. The counts are put back from the

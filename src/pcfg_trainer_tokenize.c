@@ -62,96 +62,77 @@ int n_context_patterns = sizeof (context_patterns) / sizeof (context_patterns[0]
 #define N_CONTEXT_PATS (sizeof (context_pats) / sizeof (context_pats[0]))
 
 /* TLD list - with precomputed lengths */
-static const struct
-{
-  const char *tld;
-  int len;
-} tld_table[] = {
-  { ".com",    4 },
-  { ".org",    4 },
-  { ".edu",    4 },
-  { ".gov",    4 },
-  { ".mil",    4 },
-  { ".net",    4 },
-  { ".us",     3 },
-  { ".uk",     3 },
-  { ".ca",     3 },
-  { ".de",     3 },
-  { ".jp",     3 },
-  { ".fr",     3 },
-  { ".au",     3 },
-  { ".ru",     3 },
-  { ".ch",     3 },
-  { ".it",     3 },
-  { ".nl",     3 },
-  { ".se",     3 },
-  { ".no",     3 },
-  { ".es",     3 },
-  { ".cn",     3 },
-  { ".in",     3 },
-  { ".br",     3 },
-  { ".mx",     3 },
-  { ".kr",     3 },
-  { ".za",     3 },
-  { ".pl",     3 },
-  { ".tr",     3 },
-  { ".ir",     3 },
-  { ".id",     3 },
-  { ".sg",     3 },
-  { ".hk",     3 },
-  { ".tw",     3 },
-  { ".vn",     3 },
-  { ".ar",     3 },
-  { ".cl",     3 },
-  { ".nz",     3 },
-  { ".be",     3 },
-  { ".fi",     3 },
-  { ".dk",     3 },
-  { ".info",   5 },
-  { ".biz",    4 },
-  { ".xyz",    4 },
-  { ".online", 7 },
-  { ".site",   5 },
-  { ".top",    4 },
-  { ".club",   5 },
-  { ".live",   5 },
-  { ".shop",   5 },
-  { ".store",  6 },
-  { ".tech",   5 },
-  { ".app",    4 },
-  { ".dev",    4 },
-  { ".blog",   5 },
-  { ".cloud",  6 },
-  { ".co",     3 },
-  { ".io",     3 },
-  { ".ai",     3 },
-  { ".me",     3 },
-  { ".gg",     3 },
-  { ".tv",     3 },
-  { ".cc",     3 },
-  { ".pw",     3 },
-  { ".name",   5 },
-  { ".pro",    4 },
-  { ".win",    4 },
-  { ".loan",   5 },
-  { ".click",  6 }
-};
-#define N_TLDS (sizeof (tld_table) / sizeof (tld_table[0]))
-const char *tld_list[] = {
-  ".com", ".org", ".edu", ".gov", ".mil", ".net",
-  ".us", ".uk", ".ca", ".de", ".jp", ".fr", ".au", ".ru",
-  ".ch", ".it", ".nl", ".se", ".no", ".es", ".cn", ".in",
-  ".br", ".mx", ".kr", ".za", ".pl", ".tr", ".ir", ".id",
-  ".sg", ".hk", ".tw", ".vn", ".ar", ".cl", ".nz", ".be",
-  ".fi", ".dk",
-  ".info", ".biz", ".xyz", ".online", ".site", ".top",
-  ".club", ".live", ".shop", ".store", ".tech", ".app",
-  ".dev", ".blog", ".cloud",
-  ".co", ".io", ".ai", ".me", ".gg", ".tv", ".cc", ".pw",
-  ".name", ".pro", ".win", ".loan", ".click"
-};
+/* Whether the label a dot starts is a top level domain.
+ *
+ * The table used to be sixty-eight entries tried one at a time with strstr () against the
+ * whole password, which had two faults and one cost. It cut an address inside its own TLD,
+ * because ".in" is listed before ".info" and the first hit won. It knew none of the other
+ * thirteen hundred delegations, so anything at .network or .photography went unrecognised;
+ * and it walked the password sixty-eight times.
+ *
+ * The dot is found first and the label after it is looked up, which is one binary search
+ * over the whole of IANA's list. A TLD is letters only, so a label that holds anything else
+ * is not one and the search is never entered.
+ */
 
-int n_tlds = sizeof (tld_list) / sizeof (tld_list[0]);
+static int hp_tld_len (const char *s, int len, int dot)
+{
+  int n = 0;
+
+  while (((dot + 1 + n) < len) && (n <= pcfg_tld_maxlen))
+  {
+    const unsigned char c = (unsigned char) s[dot + 1 + n];
+
+    /* Letters, digits and the hyphen: an internationalised TLD is delegated in its punycode
+     * form, and xn--vermgensberatung-pwb is as real as .com. A label holding anything else
+     * is not a TLD and the lookup below is never entered. */
+
+    const bool ok = (((c >= 'a') && (c <= 'z')) || ((c >= '0') && (c <= '9')) || (c == '-'));
+
+    if (ok == false) break;
+
+    n++;
+  }
+
+  if ((n < 2) || (n > pcfg_tld_maxlen)) return 0;
+
+  /*
+   * The whole label, and nothing shorter. Walking `want` down from n asked instead whether
+   * the label *starts* with a delegation, and 248 of the 1438 entries are two letters, so
+   * "smithers" matched ".sm" and "commander" matched ".com". The character after the match
+   * was the only thing that had rejected those, and it went with the strstr () loop this
+   * replaced, so "john.smithers" became the host "john.sm" and the password lost its whole
+   * grammar contribution. Measured on the 169.190 rockyou passwords holding a dot: 24.4 per
+   * cent of their base structures.
+   *
+   * The boundary needs no test of its own now. The scan above stops at the first byte that
+   * is not a letter, a digit or a hyphen, so a label matched in full is a label that ends
+   * where the match ends.
+   */
+
+  int lo = 0, hi = pcfg_tld_cnt - 1;
+
+  while (lo <= hi)
+  {
+    const int mid = (lo + hi) / 2;
+
+    int c = strncmp (pcfg_tlds[mid], s + dot + 1, (size_t) n);
+
+    /* An entry whose first n characters match but that carries more is GREATER than the
+     * label, which stops here. */
+
+    if ((c == 0) && (pcfg_tlds[mid][n] != '\0')) c = 1;
+
+    if (c < 0)
+      lo = mid + 1;
+    else if (c > 0)
+      hi = mid - 1;
+    else
+      return n;
+  }
+
+  return 0;
+}
 
 static inline int make_type (char *buf, char prefix, int num)
 {
@@ -179,8 +160,8 @@ static inline int make_type (char *buf, char prefix, int num)
 static inline void set_section (pcfg_token_t *s, char *value, int vlen,
                                 char prefix, int num)
 {
-  s->value  = value;
-  s->vlen   = vlen;
+  s->value = value;
+  s->vlen = vlen;
   s->cp_len = num;
   make_type (s->type, prefix, num);
 }
@@ -188,10 +169,10 @@ static inline void set_section (pcfg_token_t *s, char *value, int vlen,
 static inline void set_section_str (pcfg_token_t *s, char *value, int vlen,
                                     const char *type, int cp_len)
 {
-  s->value  = value;
-  s->vlen   = vlen;
+  s->value = value;
+  s->vlen = vlen;
   s->cp_len = cp_len;
-  int i     = 0;
+  int i = 0;
   while (type[i] && i < PCFG_MAXTYPE - 1)
   {
     s->type[i] = type[i];
@@ -298,15 +279,20 @@ static int detect_email_in (const char *pw, int pwlen, char *lower,
     lower[i] = fast_lower ((unsigned char) pw[i]);
   lower[pwlen] = '\0';
 
-  for (int t = 0; t < (int) N_TLDS; t++)
+  /* Every dot, and the label it starts. The rightmost that is a TLD is the address's, so
+   * the scan runs to the end rather than stopping at the first hit. */
+
+  for (int dot_at = pwlen - 3; dot_at >= 1; dot_at--)
   {
-    const char *tld = tld_table[t].tld;
-    int tlen        = tld_table[t].len;
+    if (lower[dot_at] != '.') continue;
 
-    char *found = strstr (lower, tld);
-    if (!found) continue;
+    const int tlen_only = hp_tld_len (lower, pwlen, dot_at);
 
-    int tld_pos = found - lower;
+    if (tlen_only == 0) continue;
+
+    const int tlen = tlen_only + 1; /* the dot belongs to the span the rest of this expects */
+
+    int tld_pos = dot_at;
     int end_pos = tld_pos + tlen;
 
     int at_pos = -1;
@@ -328,7 +314,7 @@ static int detect_email_in (const char *pw, int pwlen, char *lower,
     provider[*provlen] = '\0';
 
     *email_start = 0;
-    *email_end   = end_pos;
+    *email_end = end_pos;
     return 1;
   }
   return 0;
@@ -346,24 +332,18 @@ static int detect_website_in (const char *pw, int pwlen, char *lower,
     lower[i] = fast_lower ((unsigned char) pw[i]);
   lower[pwlen] = '\0';
 
-  for (int t = 0; t < (int) N_TLDS; t++)
+  for (int dot_at = pwlen - 3; dot_at >= 1; dot_at--)
   {
-    const char *tld = tld_table[t].tld;
-    int tlen        = tld_table[t].len;
+    if (lower[dot_at] != '.') continue;
 
-    char *found = strstr (lower, tld);
-    if (!found) continue;
+    const int tlen_only = hp_tld_len (lower, pwlen, dot_at);
 
-    int tld_pos = found - lower;
+    if (tlen_only == 0) continue;
+
+    const int tlen = tlen_only + 1;
+
+    int tld_pos = dot_at;
     int end_pos = tld_pos + tlen;
-
-    /* Boundary check: char after TLD must not be alnum or hyphen */
-    if (end_pos < pwlen)
-    {
-      unsigned char c = (unsigned char) lower[end_pos];
-      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')
-        continue;
-    }
 
     while (end_pos < pwlen)
     {
@@ -391,42 +371,42 @@ static int detect_website_in (const char *pw, int pwlen, char *lower,
     memcpy (host, lower + dom_start, *hostlen);
     host[*hostlen] = '\0';
 
-    *pfxlen    = 0;
+    *pfxlen = 0;
     *web_start = dom_start;
-    /* Check for URL prefix: one compare for "http", then branch */
-    if (dom_start >= 7 && strncmp (lower + dom_start - 7, "http", 4) == 0)
+    /* The prefix is matched at its own length, not at one fixed offset. Looking for "http"
+     * seven bytes back is only where it sits for "http://" plus a host: https:// puts it
+     * eight back, http://www. eleven, https://www. twelve. So every other form failed the
+     * outer test, and the "www." it should have carried was written out as a host of its
+     * own. Longest first, so https://www. is not read as https://. */
+
+    static const struct
     {
-      char *hp = lower + dom_start - 7 + 4;
-      if (dom_start >= 12 && strncmp (hp, "s://www.", 8) == 0)
-      {
-        *web_start = dom_start - 12;
-        strcpy (prefix, "https://www.");
-        *pfxlen = 12;
-      }
-      else if (dom_start >= 11 && strncmp (hp, "://www.", 6) == 0)
-      {
-        *web_start = dom_start - 11;
-        strcpy (prefix, "http://www.");
-        *pfxlen = 11;
-      }
-      else if (strncmp (hp, "s://", 4) == 0)
-      {
-        *web_start = dom_start - 8;
-        strcpy (prefix, "https://");
-        *pfxlen = 8;
-      }
-      else if (strncmp (hp, "://", 3) == 0)
-      {
-        *web_start = dom_start - 7;
-        strcpy (prefix, "http://");
-        *pfxlen = 7;
-      }
-    }
-    else if (dom_start >= 4 && strncmp (lower + dom_start - 4, "www.", 4) == 0)
+      const char *s;
+      int n;
+    } hp_webpfx[] = {
+      { "https://www.", 12 },
+      { "http://www.",  11 },
+      { "https://",     8  },
+      { "http://",      7  },
+      { "www.",         4  },
+    };
+
+    for (int q = 0; q < (int) (sizeof (hp_webpfx) / sizeof (hp_webpfx[0])); q++)
     {
-      *web_start = dom_start - 4;
-      strcpy (prefix, "www.");
-      *pfxlen = 4;
+      const int n = hp_webpfx[q].n;
+
+      if (dom_start < n) continue;
+
+      if (strncmp (lower + dom_start - n, hp_webpfx[q].s, (size_t) n) != 0) continue;
+
+      *web_start = dom_start - n;
+      *pfxlen = n;
+
+      memcpy (prefix, hp_webpfx[q].s, (size_t) n);
+
+      prefix[n] = '\0';
+
+      break;
     }
 
     *web_end = end_pos;
@@ -442,24 +422,14 @@ int pcfg_tokenize (char *pw, int pwlen, pcfg_token_t *sects, int maxsects,
   {
     seen->provlen = 0;
     seen->hostlen = 0;
-    seen->pfxlen  = 0;
+    seen->pfxlen = 0;
   }
 
   if (pwlen <= 0 || maxsects <= 0 || pwlen >= PCFG_MAXLINE) return 0;
 
   memset (tag, TAG_NONE, pwlen);
 
-  pcfg_kb_walk_t walks[16];
-  int nwalks = pcfg_keyboard_walks (pw, pwlen, walks, 16);
-  for (int w = 0; w < nwalks; w++)
-  {
-    const unsigned char t = (w & 1) ? TAG_KBD_B : TAG_KBD;
-
-    for (int j = walks[w].start; j < walks[w].start + walks[w].len; j++)
-      tag[j] = t;
-  }
-
-  /* Email detection, over the untagged regions. */
+  /* Email first: an address is the strongest shape in a password. */
   int em_start, em_end, provlen;
   char provider[256];
   if (detect_email_in (pw, pwlen, lower, &em_start, &em_end, provider, &provlen))
@@ -515,6 +485,34 @@ int pcfg_tokenize (char *pw, int pwlen, pcfg_token_t *sects, int maxsects,
     }
   }
 
+  /* Keyboard walks, last of the three and over the untagged regions.
+   *
+   * An address is a far stronger signal than four adjacent keys, and it used to lose to
+   * one: "u@host.property" holds "erty", which is the qwerty row, so the keyboard pass
+   * claimed those bytes and the email pass found its span already taken and gave up - the
+   * whole address came out as five fragments. A walk that lands inside an address or a URL
+   * is not a walk, so it is dropped rather than allowed to cut one up.
+   */
+
+  pcfg_kb_walk_t walks[16];
+
+  const int nwalks = pcfg_keyboard_walks (pw, pwlen, walks, 16);
+
+  for (int w = 0; w < nwalks; w++)
+  {
+    bool free_span = true;
+
+    for (int j = walks[w].start; (j < walks[w].start + walks[w].len) && (free_span == true); j++)
+      if (tag[j] != TAG_NONE) free_span = false;
+
+    if (free_span == false) continue;
+
+    const unsigned char t = (w & 1) ? TAG_KBD_B : TAG_KBD;
+
+    for (int j = walks[w].start; j < walks[w].start + walks[w].len; j++)
+      tag[j] = t;
+  }
+
   /* All four bytes have to be free, not just the first: checking one and writing
    * four overwrote the keyboard pass and stranded the tail of its walk. */
   for (int j = 0; j + 3 < pwlen; j++)
@@ -537,7 +535,7 @@ int pcfg_tokenize (char *pw, int pwlen, pcfg_token_t *sects, int maxsects,
   }
 
   /* Context-sensitive patterns. Scanning all of them cost a memcmp per pattern
-   * per position; a presence bitmap built in one pass skips those whose first
+   * per position. A presence bitmap built in one pass skips those whose first
    * byte is absent. Order is unchanged, so the tagging is identical. */
   bool ctx_seen[256];
   memset (ctx_seen, 0, sizeof (ctx_seen));
@@ -546,7 +544,7 @@ int pcfg_tokenize (char *pw, int pwlen, pcfg_token_t *sects, int maxsects,
   for (int p = 0; p < (int) N_CONTEXT_PATS; p++)
   {
     const char *pat = context_pats[p].pat;
-    int plen        = context_pats[p].len;
+    int plen = context_pats[p].len;
     if (!ctx_seen[(unsigned char) pat[0]]) continue;
     for (int j = 0; j + plen <= pwlen; j++)
     {
@@ -573,7 +571,7 @@ int pcfg_tokenize (char *pw, int pwlen, pcfg_token_t *sects, int maxsects,
   }
 
   int nsects = 0;
-  int i      = 0;
+  int i = 0;
 
   while (i < pwlen && nsects < maxsects - 1)
   {
@@ -610,15 +608,22 @@ int pcfg_tokenize (char *pw, int pwlen, pcfg_token_t *sects, int maxsects,
     {
       /* Four is the minimum for a walk, where the section is made and not tagged. */
       const unsigned char t = tag[i];
-      const int start       = i;
+      const int start = i;
 
       while (i < pwlen && tag[i] == t) i++;
 
       const int klen = i - start;
 
-      if (klen >= 4)
+      /* The span is bytes and the section number is characters, and they part company the
+       * moment a walk is not ASCII: six Cyrillic keys are twelve bytes, and writing K12
+       * sends the value to Keyboard/12.txt and tells a reader the token contributes twelve
+       * characters. Both are wrong by the same six. */
+
+      const int kcp = utf8_cplen (&pw[start], klen);
+
+      if (kcp >= 4)
       {
-        set_section (&sects[nsects], &pw[start], klen, 'K', klen);
+        set_section (&sects[nsects], &pw[start], klen, 'K', kcp);
         nsects++;
       }
       else
@@ -653,21 +658,26 @@ int pcfg_tokenize (char *pw, int pwlen, pcfg_token_t *sects, int maxsects,
 
       if (utf8_is_alpha (cp))
       {
+        /* The run carries the marks that hang off its letters: a decomposed
+         * accent, a Thai vowel sign, a Devanagari matra. Opening on one is what
+         * it does not do, and the entry test above is the letter alone. */
         int start = i;
         while (i < pwlen && tag[i] == TAG_NONE)
         {
           int n = utf8_decode (pw + i, pwlen - i, &cp);
-          if (n == 0 || !utf8_is_alpha (cp)) break;
+          if (n == 0 || (!utf8_is_alpha (cp) && !utf8_is_mark (cp))) break;
           i += n;
         }
-        int alen    = i - start;
+        int alen = i - start;
         int cpcount = utf8_cplen (pw + start, alen);
 
         /* A run long enough to be two words is offered to the word set, in as many
          * pieces as a reader could seat. A split that would not fit is no split. */
         int parts[PCFG_MAXSLOT / 2];
         int nparts = 0;
-        if (hp_words && cpcount >= 8)
+        /* The splitter's own minimum, not a literal that assumed the default --mw-len-min:
+         * with a smaller one it was never asked about runs that are two of the user's words. */
+        if (hp_words && (cpcount >= pcfg_multiword_min_split (hp_words)))
           nparts = pcfg_multiword_parse (hp_words, &pw[start], alen, parts, PCFG_MAXSLOT / 2);
 
         if (nparts > 1)

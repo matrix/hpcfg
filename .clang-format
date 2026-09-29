@@ -15,7 +15,10 @@ SortIncludes: false
 MaxEmptyLinesToKeep: 1
 KeepEmptyLinesAtTheStartOfBlocks: false
 IndentCaseLabels: true
-AlignConsecutiveAssignments: Consecutive
+# Consecutive was the obvious choice and it cost more than it gave: the alignment groups
+# differ between clang-format 20 and 21, so the same tree is clean under one and rejected by
+# the other, and the trainer had one such line. None is what every version agrees on.
+AlignConsecutiveAssignments: None
 AlignConsecutiveDeclarations: false
 AlignTrailingComments: true
 ReflowComments: true

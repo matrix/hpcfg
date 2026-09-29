@@ -1,0 +1,14 @@
+# Generated tables. The generator decides their shape, not clang-format, and
+# reformatting them would make the CI diff against a fresh run fail for reasons
+# that have nothing to do with the data.
+#
+#   src/pcfg_unicode_tables.c   tools/gen_unicode_tables.go
+#   src/pcfg_keyboard_tables.c  tools/gen_keyboards.py
+#   src/pcfg_tld_table.c        tools/gen_tlds.py
+#
+# Matched by shape rather than named one by one, which is how tools/ came to be
+# given one line in the workflow: a fourth generated table is covered the day it
+# is added, instead of the day someone notices it was not.
+
+src/pcfg_*_table.c
+src/pcfg_*_tables.c

@@ -1,0 +1,83 @@
+name: CI
+
+##
+## The gate. Formatting is cheap to check and expensive to argue about, so it is checked first
+## and the build only starts once it passes: nine build jobs are not worth spending on a tree
+## that has a brace in the wrong place.
+##
+## build.yml holds the build and is called from here rather than triggered on its own, which is
+## why it carries workflow_call and no push. The alternative, workflow_run, starts the build
+## detached from the pull request and always from the default branch's copy of the workflow, so
+## a change to build.yml could not test itself.
+##
+## clang-format is named with its version rather than left to whatever "clang-format" resolves
+## to, because the version matters: AlignConsecutiveAssignments groups differently from
+## clang-format 21 on, and this tree used to be clean under one version and rejected by
+## another. .clang-format asks for no alignment at all now, and the result was checked to be
+## accepted unchanged by 18, 19, 20 and 23.
+##
+## 18 is the one named for two reasons that agree. The ubuntu-24.04 image installs 16, 17 and
+## 18 (images/ubuntu/scripts/build/install-clang.sh in actions/runner-images, driven by
+## toolset-2404.json), so on today's runner there is nothing to fetch. And it is what a plain
+## "apt install clang-format" gives on Ubuntu 24.04, so the CI and whoever reformats this tree
+## by hand run the same binary without having to agree on anything.
+##
+## What the image ships is not a promise, though: the default clang has moved from 14 to 16 to
+## 18 over the image's life and will move again. So the step installs the version when it is
+## not already there, rather than assuming. On a runner that has it the check costs one
+## command; on one that does not, it costs an apt fetch and still checks the same version.
+##
+## The one place 18 differs from later versions is a braced initializer inside a macro, and
+## include/pcfg_platform.h keeps that line out of its way with a clang-format off guard rather
+## than taking a shape that every other version would then reject.
+##
+
+on:
+  push:
+    branches:
+      - '**'
+    paths:
+      - 'include/**.h'
+      - 'src/**.c'
+      - 'tests/**'
+      - 'tools/**'
+      - 'Makefile'
+      - '.clang-format'
+      - '.clang-format-ignore'
+      - '.github/workflows/*.yml'
+  pull_request:
+    paths:
+      - 'include/**.h'
+      - 'src/**.c'
+      - 'tests/**'
+      - 'tools/**'
+      - 'Makefile'
+      - '.clang-format'
+      - '.clang-format-ignore'
+      - '.github/workflows/*.yml'
+  workflow_dispatch:
+
+jobs:
+
+  ##
+  ## The generated tables under src/ are excluded by .clang-format-ignore rather than skipped
+  ## here, so this command covers whatever is added next without being told about it.
+  ##
+  format:
+    name: sources are clang-formatted
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check
+        run: |
+          if ! command -v clang-format-18 > /dev/null; then
+            sudo apt-get update && sudo apt-get install -y clang-format-18
+          fi
+          clang-format-18 --version
+          clang-format-18 --dry-run -Werror src/*.c include/*.h
+
+  build:
+    needs: format
+    uses: ./.github/workflows/build.yml
